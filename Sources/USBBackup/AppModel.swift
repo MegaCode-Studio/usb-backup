@@ -1,0 +1,270 @@
+import Foundation
+import SwiftUI
+import AppKit
+import ServiceManagement
+
+final class AppModel: ObservableObject {
+    @Published var jobs: [BackupJob] = []
+    @Published var volumes: [Volume] = []
+    @Published var runningJobIDs: Set<UUID> = []
+    @Published var statusText: String = "Ready"
+    @Published var logTail: [String] = []
+    @Published var notifyOnFinish: Bool = true
+    @Published var launchAtLogin: Bool = false
+    @Published var selectedJobID: UUID? = nil
+
+    private var started = false
+    private var mountObserver: NSObjectProtocol?
+
+    // MARK: Paths
+
+    static let supportDirectory: URL = {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("USBBackup", isDirectory: true)
+    }()
+
+    static let configURL: URL = supportDirectory.appendingPathComponent("config.json")
+
+    static let logURL: URL = {
+        URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs/USBBackup.log")
+    }()
+
+    var logPath: String { AppModel.logURL.path }
+
+    // MARK: Start up
+
+    func start() {
+        guard !started else { return }
+        started = true
+        load()
+        refreshVolumes()
+        watchForMounts()
+        refreshLoginStatus()
+        reloadLogTail()
+
+        // If a backup disk is already plugged in when the app opens, back it up.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self = self else { return }
+            self.refreshVolumes()
+            self.runJobsForPluggedInDisks()
+        }
+    }
+
+    private func watchForMounts() {
+        guard mountObserver == nil else { return }
+        mountObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didMountNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.refreshVolumes()
+            // Give the disk a moment to finish appearing, then back it up.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                self.refreshVolumes()
+                self.runJobsForPluggedInDisks()
+            }
+        }
+    }
+
+    // MARK: Settings
+
+    func load() {
+        guard let data = try? Data(contentsOf: AppModel.configURL) else { return }
+        guard let config = try? JSONDecoder().decode(AppConfig.self, from: data) else { return }
+        jobs = config.jobs
+        notifyOnFinish = config.notifyOnFinish
+    }
+
+    func save() {
+        let config = AppConfig(jobs: jobs, notifyOnFinish: notifyOnFinish)
+        do {
+            try FileManager.default.createDirectory(at: AppModel.supportDirectory, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(config)
+            try data.write(to: AppModel.configURL, options: .atomic)
+        } catch {
+            statusText = "Could not save settings: \(error.localizedDescription)"
+        }
+    }
+
+    func setNotify(_ on: Bool) {
+        notifyOnFinish = on
+        save()
+    }
+
+    // MARK: Disks
+
+    func refreshVolumes() {
+        volumes = DiskService.mountedVolumes()
+    }
+
+    func isPluggedIn(token: String) -> Bool {
+        volumes.contains(where: { $0.markerToken == token })
+    }
+
+    func volume(forToken token: String) -> Volume? {
+        volumes.first(where: { $0.markerToken == token })
+    }
+
+    func runJobsForPluggedInDisks() {
+        for job in jobs where job.enabled {
+            guard isPluggedIn(token: job.token) else { continue }
+            if runningJobIDs.contains(job.id) { continue }
+            startBackup(jobID: job.id, volumePath: nil)
+        }
+    }
+
+    // MARK: Copies on the disk
+
+    func snapshots(for job: BackupJob) -> [Snapshot] {
+        guard let vol = volume(forToken: job.token) else { return [] }
+        return SnapshotStore.list(on: vol.mountPath, job: job)
+    }
+
+    // MARK: Jobs
+
+    func addJob(volumeName: String, token: String) {
+        if let index = jobs.firstIndex(where: { $0.token == token }) {
+            jobs[index].volumeName = volumeName
+            selectedJobID = jobs[index].id
+            save()
+            refreshVolumes()
+            writeReadMe(for: jobs[index])
+            return
+        }
+        var job = BackupJob()
+        job.token = token
+        job.volumeName = volumeName
+        jobs.append(job)
+        selectedJobID = job.id
+        save()
+        refreshVolumes()
+        writeReadMe(for: job)
+    }
+
+    private func writeReadMe(for job: BackupJob) {
+        guard let vol = volume(forToken: job.token) else { return }
+        BackupEngine.writeReadMe(volumePath: vol.mountPath, job: job)
+    }
+
+    func updateJob(_ id: UUID, _ change: (inout BackupJob) -> Void) {
+        guard let index = jobs.firstIndex(where: { $0.id == id }) else { return }
+        change(&jobs[index])
+        save()
+    }
+
+    func removeJob(_ id: UUID) {
+        jobs.removeAll { $0.id == id }
+        if selectedJobID == id {
+            selectedJobID = nil
+        }
+        save()
+    }
+
+    func binding<T>(jobID: UUID, keyPath: WritableKeyPath<BackupJob, T>, fallback: T) -> Binding<T> {
+        Binding(
+            get: {
+                if let index = self.jobs.firstIndex(where: { $0.id == jobID }) {
+                    return self.jobs[index][keyPath: keyPath]
+                }
+                return fallback
+            },
+            set: { newValue in
+                guard let index = self.jobs.firstIndex(where: { $0.id == jobID }) else { return }
+                self.jobs[index][keyPath: keyPath] = newValue
+                self.save()
+            }
+        )
+    }
+
+    // MARK: Running a backup
+
+    func startBackup(jobID: UUID, volumePath: String?) {
+        guard let job = jobs.first(where: { $0.id == jobID }) else { return }
+        guard !runningJobIDs.contains(jobID) else { return }
+
+        runningJobIDs.insert(jobID)
+        statusText = "Saving a copy to \(job.volumeName)..."
+
+        let logPath = self.logPath
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .idleSystemSleepDisabled],
+            reason: "Backing up to \(job.volumeName)"
+        )
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = BackupEngine.run(job: job, volumePath: volumePath, logPath: logPath)
+            DispatchQueue.main.async { [weak self] in
+                ProcessInfo.processInfo.endActivity(activity)
+                guard let self = self else { return }
+                self.runningJobIDs.remove(jobID)
+                if let index = self.jobs.firstIndex(where: { $0.id == jobID }) {
+                    self.jobs[index].lastRun = Date()
+                    self.jobs[index].lastSucceeded = outcome.ok
+                    self.jobs[index].lastResult = outcome.message
+                }
+                self.statusText = outcome.message
+                self.save()
+                self.refreshVolumes()
+                self.reloadLogTail()
+                if self.notifyOnFinish {
+                    Notifier.show(
+                        title: outcome.ok ? "Backup finished" : "Backup problem",
+                        body: outcome.message
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: Restoring an older copy
+
+    func restore(snapshot: Snapshot, into destinationPath: String) {
+        statusText = "Restoring the \(snapshot.name) copy..."
+        let logPath = self.logPath
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = BackupEngine.restore(snapshot: snapshot, to: destinationPath, logPath: logPath)
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.statusText = outcome.message
+                self.reloadLogTail()
+                if self.notifyOnFinish {
+                    Notifier.show(
+                        title: outcome.ok ? "Restore finished" : "Restore problem",
+                        body: outcome.message
+                    )
+                }
+            }
+        }
+    }
+
+    func reloadLogTail() {
+        logTail = LogFile.tail(of: logPath, lines: 120)
+    }
+
+    // MARK: Login item
+
+    func refreshLoginStatus() {
+        launchAtLogin = (SMAppService.mainApp.status == .enabled)
+    }
+
+    func setLaunchAtLogin(_ on: Bool) {
+        do {
+            if on {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            statusText = "Could not change the login setting: \(error.localizedDescription)"
+        }
+        refreshLoginStatus()
+        if on && SMAppService.mainApp.status == .requiresApproval {
+            statusText = "Approve USB Backup in System Settings > General > Login Items."
+        }
+    }
+}

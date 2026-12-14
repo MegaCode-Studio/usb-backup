@@ -1,0 +1,462 @@
+import Foundation
+import AppKit
+
+// MARK: - Settings model
+
+struct SourceFolder: Codable, Hashable {
+    var path: String
+    var name: String { (path as NSString).lastPathComponent }
+}
+
+struct Marker: Codable {
+    static let fileName = ".usbbackup-target"
+    var app: String
+    var token: String
+    var created: Date
+    var version: Int
+}
+
+struct BackupJob: Codable, Identifiable {
+    var id: UUID = UUID()
+    var enabled: Bool = true
+    var token: String = UUID().uuidString
+    var volumeName: String = ""
+    var destinationFolder: String = "Backups"
+    var copiesToKeep: Int = 3
+    var sources: [SourceFolder] = []
+    var excludes: [String] = [".DS_Store", ".Trashes", ".fseventsd", ".Spotlight-V100"]
+    var createdAt: Date = Date()
+    var lastRun: Date? = nil
+    var lastResult: String? = nil
+    var lastSucceeded: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case id, enabled, token, volumeName, destinationFolder, copiesToKeep
+        case sources, excludes, createdAt, lastRun, lastResult, lastSucceeded
+    }
+
+    init() {}
+
+    // Read whatever is in the settings file, and use a sensible default for
+    // anything that is missing (so older settings files still load).
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        token = try container.decodeIfPresent(String.self, forKey: .token) ?? UUID().uuidString
+        volumeName = try container.decodeIfPresent(String.self, forKey: .volumeName) ?? ""
+        destinationFolder = try container.decodeIfPresent(String.self, forKey: .destinationFolder) ?? "Backups"
+        copiesToKeep = try container.decodeIfPresent(Int.self, forKey: .copiesToKeep) ?? 3
+        sources = try container.decodeIfPresent([SourceFolder].self, forKey: .sources) ?? []
+        excludes = try container.decodeIfPresent([String].self, forKey: .excludes)
+            ?? [".DS_Store", ".Trashes", ".fseventsd", ".Spotlight-V100"]
+        createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        lastRun = try container.decodeIfPresent(Date.self, forKey: .lastRun)
+        lastResult = try container.decodeIfPresent(String.self, forKey: .lastResult)
+        lastSucceeded = try container.decodeIfPresent(Bool.self, forKey: .lastSucceeded) ?? false
+    }
+}
+
+struct AppConfig: Codable {
+    var jobs: [BackupJob] = []
+    var notifyOnFinish: Bool = true
+}
+
+// MARK: - Disks
+
+struct Volume: Identifiable, Hashable {
+    var id: String { mountPath }
+    let name: String
+    let mountPath: String
+    let uuid: String
+    let format: String
+    let totalBytes: Int64
+    let freeBytes: Int64
+    let isRemovable: Bool
+    let markerToken: String?
+
+    var hasMarker: Bool { markerToken != nil }
+    var isSystem: Bool { mountPath == "/" }
+}
+
+enum DiskService {
+    static let markerFileName = Marker.fileName
+
+    static func mountedVolumes() -> [Volume] {
+        let keys: [URLResourceKey] = [
+            .volumeNameKey,
+            .volumeUUIDStringKey,
+            .volumeTotalCapacityKey,
+            .volumeAvailableCapacityKey,
+            .volumeIsRemovableKey,
+            .volumeLocalizedFormatDescriptionKey
+        ]
+        let keySet = Set(keys)
+        let urls = FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: keys,
+            options: [.skipHiddenVolumes]
+        ) ?? []
+
+        var result: [Volume] = []
+        for url in urls {
+            let path = url.path
+            let values = try? url.resourceValues(forKeys: keySet)
+            let name = values?.volumeName ?? url.lastPathComponent
+            let marker = readMarker(in: path)
+            let volume = Volume(
+                name: name,
+                mountPath: path,
+                uuid: values?.volumeUUIDString ?? "",
+                format: values?.volumeLocalizedFormatDescription ?? "",
+                totalBytes: Int64(values?.volumeTotalCapacity ?? 0),
+                freeBytes: Int64(values?.volumeAvailableCapacity ?? 0),
+                isRemovable: values?.volumeIsRemovable ?? false,
+                markerToken: marker?.token
+            )
+            result.append(volume)
+        }
+        return result.sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    static func readMarker(in volumePath: String) -> Marker? {
+        let url = URL(fileURLWithPath: volumePath).appendingPathComponent(markerFileName)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(Marker.self, from: data)
+    }
+
+    static func writeMarker(in volumePath: String, token: String) throws {
+        let url = URL(fileURLWithPath: volumePath).appendingPathComponent(markerFileName)
+        let marker = Marker(app: "USBBackup", token: token, created: Date(), version: 1)
+        let data = try JSONEncoder().encode(marker)
+        try data.write(to: url, options: .atomic)
+    }
+
+    static func renameVolume(at mountPath: String, to newName: String) throws {
+        let out = ProcessRunner.run("/usr/sbin/diskutil", ["rename", mountPath, newName])
+        if out.status != 0 {
+            throw NSError(
+                domain: "USBBackup",
+                code: Int(out.status),
+                userInfo: [NSLocalizedDescriptionKey: out.output.trimmingCharacters(in: .whitespacesAndNewlines)]
+            )
+        }
+    }
+}
+
+// MARK: - Running commands
+
+struct ProcessOutput {
+    let status: Int32
+    let output: String
+}
+
+enum ProcessRunner {
+    static func run(_ path: String, _ arguments: [String]) -> ProcessOutput {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        do {
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            let text = String(data: data, encoding: .utf8) ?? ""
+            return ProcessOutput(status: process.terminationStatus, output: text)
+        } catch {
+            return ProcessOutput(status: -1, output: error.localizedDescription)
+        }
+    }
+
+    /// Runs a long command (rsync) with all of its output appended to the log file.
+    static func runLogged(_ path: String, _ arguments: [String], logPath: String) -> Int32 {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: logPath) {
+            fm.createFile(atPath: logPath, contents: nil)
+        }
+        guard let handle = FileHandle(forWritingAtPath: logPath) else { return -2 }
+        defer { try? handle.close() }
+        handle.seekToEndOfFile()
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = arguments
+        process.standardOutput = handle
+        process.standardError = handle
+        process.standardInput = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus
+        } catch {
+            return -1
+        }
+    }
+}
+
+enum LogFile {
+    static func append(_ line: String, to path: String) {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: path) {
+            fm.createFile(atPath: path, contents: nil)
+        }
+        guard let handle = FileHandle(forWritingAtPath: path) else { return }
+        handle.seekToEndOfFile()
+        if let data = (line + "\n").data(using: .utf8) {
+            handle.write(data)
+        }
+        try? handle.close()
+    }
+
+    static func tail(of path: String, lines: Int) -> [String] {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+        let all = text.components(separatedBy: "\n")
+        if all.count <= lines { return all }
+        return Array(all.suffix(lines))
+    }
+}
+
+// MARK: - Dated copies on the disk
+
+struct Snapshot {
+    let name: String
+    let path: String
+}
+
+enum SnapshotStore {
+    // Copy folders are named after the day they were made: 2026-12-14
+    private static let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    static func todayName() -> String {
+        formatter.string(from: Date())
+    }
+
+    static func root(on volumePath: String, job: BackupJob) -> URL {
+        URL(fileURLWithPath: volumePath)
+            .appendingPathComponent(job.destinationFolder, isDirectory: true)
+    }
+
+    /// All dated copies on the disk, newest first.
+    static func list(on volumePath: String, job: BackupJob) -> [Snapshot] {
+        let rootURL = root(on: volumePath, job: job)
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: rootURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+
+        var snapshots: [Snapshot] = []
+        for item in items {
+            let name = item.lastPathComponent
+            if formatter.date(from: name) != nil {
+                snapshots.append(Snapshot(name: name, path: item.path))
+            }
+        }
+        return snapshots.sorted { $0.name > $1.name }
+    }
+
+    static func readMeText() -> String {
+        let macName = ProcessInfo.processInfo.hostName
+        return """
+        USB Backup disk
+        ===============
+
+        This disk is used by the USB Backup app on \(macName).
+
+        Every day this disk is plugged in, the app saves a fresh dated folder in here.
+        For example:
+
+            \(todayName())/Documents/...
+
+        Older dated folders are never changed. To get an old file back:
+
+          1. Open the disk in Finder.
+          2. Open the folder with the date you want.
+          3. Copy the file or folder back to your Mac.
+
+        The newest dated folder is the most recent copy of your files.
+        """
+    }
+}
+
+// MARK: - The backup itself
+
+struct BackupOutcome {
+    let ok: Bool
+    let message: String
+}
+
+enum BackupEngine {
+    static func rsyncPath() -> String {
+        let candidates = ["/opt/homebrew/bin/rsync", "/usr/local/bin/rsync", "/usr/bin/rsync"]
+        for candidate in candidates where FileManager.default.isExecutableFile(atPath: candidate) {
+            return candidate
+        }
+        return "/usr/bin/rsync"
+    }
+
+    static func arguments(source: String, destination: String, excludes: [String], removeExtras: Bool) -> [String] {
+        var args: [String] = ["-a"]
+        if removeExtras {
+            args.append("--delete")
+        }
+        for raw in excludes {
+            let pattern = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if pattern.isEmpty { continue }
+            args.append("--exclude")
+            args.append(pattern)
+        }
+        args.append(source.hasSuffix("/") ? source : source + "/")
+        args.append(destination.hasSuffix("/") ? destination : destination + "/")
+        return args
+    }
+
+    static func destinationFolderName(for source: SourceFolder, in job: BackupJob) -> String {
+        let base = source.name
+        let sameName = job.sources.filter { $0.name == base }
+        if sameName.count <= 1 { return base }
+        if let position = sameName.firstIndex(where: { $0.path == source.path }) {
+            return "\(base) \(position + 1)"
+        }
+        return base
+    }
+
+    /// Makes (or refreshes) today's copy on the disk, then deletes the oldest
+    /// copies so that no more than `job.copiesToKeep` remain.
+    static func run(job: BackupJob, volumePath: String?, logPath: String) -> BackupOutcome {
+        var resolved = volumePath
+        if resolved == nil {
+            resolved = DiskService.mountedVolumes().first(where: { $0.markerToken == job.token })?.mountPath
+        }
+        guard let volPath = resolved else {
+            return BackupOutcome(ok: false, message: "The disk is not plugged in")
+        }
+        guard let marker = DiskService.readMarker(in: volPath), marker.token == job.token else {
+            return BackupOutcome(ok: false, message: "This is not the right disk (marker file missing or different)")
+        }
+        guard !job.sources.isEmpty else {
+            return BackupOutcome(ok: false, message: "No folders have been chosen for this disk yet")
+        }
+
+        let rootURL = SnapshotStore.root(on: volPath, job: job)
+        do {
+            try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        } catch {
+            return BackupOutcome(ok: false, message: "Could not create the \"\(job.destinationFolder)\" folder on the disk")
+        }
+
+        let today = SnapshotStore.todayName()
+        let snapshotURL = rootURL.appendingPathComponent(today, isDirectory: true)
+        try? FileManager.default.createDirectory(at: snapshotURL, withIntermediateDirectories: true)
+
+        LogFile.append("", to: logPath)
+        LogFile.append("=== \(Date()) backup of \(job.volumeName) into copy \(today) ===", to: logPath)
+
+        let rsync = rsyncPath()
+        var failed = 0
+        var copied = 0
+
+        for source in job.sources {
+            if !FileManager.default.fileExists(atPath: source.path) {
+                LogFile.append("MISSING source folder: \(source.path)", to: logPath)
+                failed += 1
+                continue
+            }
+            let folderName = destinationFolderName(for: source, in: job)
+            let destination = snapshotURL.appendingPathComponent(folderName, isDirectory: true).path
+            let args = arguments(source: source.path, destination: destination, excludes: job.excludes, removeExtras: true)
+            LogFile.append("$ \(rsync) \(args.joined(separator: " "))", to: logPath)
+            let status = ProcessRunner.runLogged(rsync, args, logPath: logPath)
+            if status == 0 {
+                copied += 1
+            } else {
+                failed += 1
+                LogFile.append("rsync finished with error code \(status)", to: logPath)
+            }
+        }
+
+        // Throw away the oldest copies if there are now too many.
+        var removed = 0
+        let keep = max(1, job.copiesToKeep)
+        let all = SnapshotStore.list(on: volPath, job: job)
+        if all.count > keep {
+            for old in all.suffix(all.count - keep) {
+                do {
+                    try FileManager.default.removeItem(atPath: old.path)
+                    removed += 1
+                    LogFile.append("Deleted old copy \(old.name)", to: logPath)
+                } catch {
+                    LogFile.append("Could not delete old copy \(old.name): \(error.localizedDescription)", to: logPath)
+                }
+            }
+        }
+        let remaining = SnapshotStore.list(on: volPath, job: job).count
+
+        if failed == 0 {
+            let foldersWord = copied == 1 ? "folder" : "folders"
+            let copiesWord = remaining == 1 ? "copy" : "copies"
+            var message = "Saved copy \(today) of \(copied) \(foldersWord) - \(remaining) \(copiesWord) on the disk"
+            if removed > 0 {
+                message += " (oldest copy deleted)"
+            }
+            return BackupOutcome(ok: true, message: message)
+        }
+        if copied == 0 {
+            return BackupOutcome(ok: false, message: "Backup failed - open the log for details")
+        }
+        return BackupOutcome(ok: false, message: "\(copied) folder(s) copied, \(failed) failed - open the log for details")
+    }
+
+    /// Copies one dated folder from the disk back to a folder on the Mac.
+    static func restore(snapshot: Snapshot, to destinationPath: String, logPath: String) -> BackupOutcome {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: destinationPath, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return BackupOutcome(ok: false, message: "Choose a folder to restore into")
+        }
+        let rsync = rsyncPath()
+        let args = [
+            "-a",
+            snapshot.path.hasSuffix("/") ? snapshot.path : snapshot.path + "/",
+            destinationPath.hasSuffix("/") ? destinationPath : destinationPath + "/"
+        ]
+        LogFile.append("", to: logPath)
+        LogFile.append("=== \(Date()) restore of copy \(snapshot.name) into \(destinationPath) ===", to: logPath)
+        LogFile.append("$ \(rsync) \(args.joined(separator: " "))", to: logPath)
+        let status = ProcessRunner.runLogged(rsync, args, logPath: logPath)
+        if status == 0 {
+            return BackupOutcome(ok: true, message: "Restored copy \(snapshot.name) into \(destinationPath)")
+        }
+        return BackupOutcome(ok: false, message: "Restore failed - open the log for details")
+    }
+
+    /// A plain-text note left on the disk explaining how to get files back.
+    static func writeReadMe(volumePath: String, job: BackupJob) {
+        let rootURL = SnapshotStore.root(on: volumePath, job: job)
+        try? FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        let url = rootURL.appendingPathComponent("READ ME - how to restore.txt")
+        try? SnapshotStore.readMeText().write(to: url, atomically: true, encoding: .utf8)
+    }
+}
+
+// MARK: - Notifications
+
+enum Notifier {
+    static func show(title: String, body: String) {
+        let script = "display notification \"\(escape(body))\" with title \"\(escape(title))\""
+        _ = ProcessRunner.run("/usr/bin/osascript", ["-e", script])
+    }
+
+    private static func escape(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+}

@@ -1,0 +1,549 @@
+import SwiftUI
+import AppKit
+
+func volumeSize(_ bytes: Int64) -> String {
+    let formatter = ByteCountFormatter()
+    formatter.countStyle = .file
+    return formatter.string(fromByteCount: bytes)
+}
+
+// MARK: - Main window
+
+struct ContentView: View {
+    @EnvironmentObject var model: AppModel
+    @State private var showPrepareSheet = false
+
+    var body: some View {
+        NavigationSplitView {
+            sidebar
+        } detail: {
+            detail
+        }
+        .sheet(isPresented: $showPrepareSheet) {
+            PrepareDiskSheet()
+                .environmentObject(model)
+        }
+        .onAppear { model.start() }
+        .frame(minWidth: 900, minHeight: 560)
+    }
+
+    private var sidebar: some View {
+        List(selection: $model.selectedJobID) {
+            Section("Backup disks") {
+                ForEach(model.jobs) { job in
+                    JobRow(
+                        job: job,
+                        isRunning: model.runningJobIDs.contains(job.id),
+                        isPluggedIn: model.isPluggedIn(token: job.token)
+                    )
+                    .tag(job.id)
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .frame(minWidth: 240)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    showPrepareSheet = true
+                } label: {
+                    Label("Set up a disk", systemImage: "plus")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var detail: some View {
+        if let id = model.selectedJobID, model.jobs.contains(where: { $0.id == id }) {
+            JobDetail(jobID: id)
+        } else {
+            WelcomeView(showPrepareSheet: $showPrepareSheet)
+        }
+    }
+}
+
+struct JobRow: View {
+    let job: BackupJob
+    let isRunning: Bool
+    let isPluggedIn: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: isRunning ? "arrow.triangle.2.circlepath" : "externaldrive")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(job.volumeName.isEmpty ? "Unnamed disk" : job.volumeName)
+                Text(isRunning ? "Copying..." : (isPluggedIn ? "Plugged in" : "Not plugged in"))
+                    .font(.caption)
+                    .foregroundStyle(isPluggedIn ? Color.green : Color.secondary)
+            }
+        }
+    }
+}
+
+struct WelcomeView: View {
+    @Binding var showPrepareSheet: Bool
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "externaldrive.badge.plus")
+                .font(.system(size: 48))
+                .foregroundStyle(.secondary)
+            Text("No disk selected")
+                .font(.title3)
+            Text("Plug in a USB stick, click \u{201C}Set up a disk\u{2026}\u{201D} and give it a name. The app writes a small hidden marker file to the stick so it can recognise it every time it is plugged in.")
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: 420)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Set up a disk\u{2026}") { showPrepareSheet = true }
+                .buttonStyle(.borderedProminent)
+        }
+        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - One disk
+
+struct JobDetail: View {
+    @EnvironmentObject var model: AppModel
+    let jobID: UUID
+    @State private var newExclude: String = ""
+
+    private var job: BackupJob? {
+        model.jobs.first(where: { $0.id == jobID })
+    }
+
+    var body: some View {
+        if let job = job {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    header(job)
+                    Divider()
+                    copiesSection(job)
+                    Divider()
+                    folders(job)
+                    Divider()
+                    ignoredFiles(job)
+                    Divider()
+                    restoreSection(job)
+                    Divider()
+                    activity(job)
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else {
+            Text("This disk is no longer in the list.")
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    // -- sections --
+
+    private func header(_ job: BackupJob) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Image(systemName: model.runningJobIDs.contains(job.id) ? "arrow.triangle.2.circlepath" : "externaldrive")
+                    .font(.largeTitle)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(job.volumeName.isEmpty ? "Unnamed disk" : job.volumeName)
+                        .font(.title2.bold())
+                    Text("Backup disk \u{00B7} ID \(job.token.prefix(8))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if model.isPluggedIn(token: job.token) {
+                    Label("Plugged in", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(Color.green)
+                } else {
+                    Label("Not plugged in", systemImage: "minus.circle")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text("To rename the disk, choose \u{201C}Set up a disk\u{2026}\u{201D} again and pick the same stick.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func copiesSection(_ job: BackupJob) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("How many copies should the disk keep?")
+                .font(.headline)
+            HStack(spacing: 12) {
+                Stepper(value: model.binding(jobID: job.id, keyPath: \.copiesToKeep, fallback: 3), in: 1...20) {
+                    Text(job.copiesToKeep == 1 ? "Keep 1 copy" : "Keep \(job.copiesToKeep) copies")
+                        .frame(minWidth: 130, alignment: .leading)
+                }
+                .frame(width: 260)
+            }
+            Text("Each day the disk is plugged in, the app saves a fresh dated copy of your folders, for example Backups/2026-12-14/Documents. Older copies are never changed, so if you delete or overwrite something by mistake, plug the disk in and copy the file back from yesterday's (or last week's) copy. Plugging the disk in a second time on the same day just updates that day's copy. When the disk already has this many copies, the oldest one is deleted before the new one is made.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Space: each copy is a full copy of the folders below, so the disk needs room for about \(job.copiesToKeep) of them.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func folders(_ job: BackupJob) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("What should be copied to this disk?")
+                .font(.headline)
+            if job.sources.isEmpty {
+                Text("Nothing chosen yet. Click \u{201C}Add folder\u{2026}\u{201D} and pick folders on this Mac, for example Documents or a project folder.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(job.sources, id: \.path) { source in
+                HStack(spacing: 8) {
+                    Image(systemName: "folder")
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(source.name)
+                        Text(source.path)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                    Button {
+                        model.updateJob(job.id) { j in
+                            j.sources.removeAll { $0.path == source.path }
+                        }
+                    } label: {
+                        Image(systemName: "minus.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Remove this folder from the backup")
+                }
+            }
+            Button {
+                chooseFolders(for: job.id)
+            } label: {
+                Label("Add folder\u{2026}", systemImage: "plus")
+            }
+        }
+    }
+
+    private func ignoredFiles(_ job: BackupJob) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("File names to skip")
+                .font(.headline)
+            Text("These are left out of the copy (macOS junk files). * works as a wildcard.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            ForEach(job.excludes, id: \.self) { pattern in
+                HStack {
+                    Text(pattern)
+                        .font(.system(.body, design: .monospaced))
+                    Spacer()
+                    Button {
+                        model.updateJob(job.id) { j in
+                            j.excludes.removeAll { $0 == pattern }
+                        }
+                    } label: {
+                        Image(systemName: "minus.circle")
+                    }
+                    .buttonStyle(.borderless)
+                }
+                .frame(maxWidth: 340)
+            }
+            HStack {
+                TextField("Add another name to skip", text: $newExclude)
+                    .frame(width: 220)
+                Button("Add") {
+                    let value = newExclude.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !value.isEmpty {
+                        model.updateJob(job.id) { j in
+                            if !j.excludes.contains(value) { j.excludes.append(value) }
+                        }
+                    }
+                    newExclude = ""
+                }
+            }
+        }
+    }
+
+    private func restoreSection(_ job: BackupJob) -> some View {
+        let snapshots = model.snapshots(for: job)
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Copies on this disk")
+                .font(.headline)
+            if !model.isPluggedIn(token: job.token) {
+                Text("Plug the disk in to see the copies on it.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else if snapshots.isEmpty {
+                Text("No copies on the disk yet. The first one is saved the next time it backs up.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(snapshots, id: \.name) { snapshot in
+                    HStack(spacing: 10) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .foregroundStyle(.secondary)
+                        Text(snapshot.name)
+                            .font(.system(.body, design: .monospaced))
+                        Spacer()
+                        Button("Restore this copy\u{2026}") {
+                            restore(snapshot: snapshot)
+                        }
+                    }
+                    .frame(maxWidth: 480)
+                }
+                Text("Restore puts a copy of that day's files into a folder you choose. You can also do it by hand: open the disk in Finder, open the dated folder, and drag the file you want back onto your Mac.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func activity(_ job: BackupJob) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Activity")
+                .font(.headline)
+            HStack(spacing: 14) {
+                Button {
+                    model.startBackup(jobID: job.id, volumePath: nil)
+                } label: {
+                    Label(model.runningJobIDs.contains(job.id) ? "Backing up\u{2026}" : "Back up now",
+                          systemImage: "arrow.right.circle")
+                }
+                .disabled(model.runningJobIDs.contains(job.id) || !model.isPluggedIn(token: job.token))
+
+                Toggle("Notify me when finished", isOn: Binding(
+                    get: { model.notifyOnFinish },
+                    set: { model.setNotify($0) }
+                ))
+
+                Toggle("Start at login", isOn: Binding(
+                    get: { model.launchAtLogin },
+                    set: { model.setLaunchAtLogin($0) }
+                ))
+
+                Button("Show log file") {
+                    NSWorkspace.shared.open(AppModel.logURL)
+                }
+            }
+
+            if let last = job.lastRun {
+                Text("Last backup: \(last.formatted(date: .abbreviated, time: .shortened)) \u{2014} \(job.lastResult ?? "")")
+                    .font(.callout)
+                    .foregroundStyle(job.lastSucceeded ? Color.secondary : Color.red)
+            } else {
+                Text("No backup has run yet.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+            logBox
+        }
+    }
+
+    private var logBox: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 2) {
+                if model.logTail.isEmpty {
+                    Text("The log will appear here after the first backup.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(model.logTail.indices, id: \.self) { index in
+                    Text(model.logTail[index])
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(8)
+        }
+        .frame(height: 150)
+        .background(Color(nsColor: .textBackgroundColor).opacity(0.6))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    // -- choosing folders --
+
+    private func chooseFolders(for jobID: UUID) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Add to backup"
+        panel.message = "Choose the folder(s) to copy to this disk"
+        if panel.runModal() == .OK {
+            model.updateJob(jobID) { j in
+                for url in panel.urls {
+                    if !j.sources.contains(where: { $0.path == url.path }) {
+                        j.sources.append(SourceFolder(path: url.path))
+                    }
+                }
+            }
+        }
+    }
+
+    // -- restoring --
+
+    private func restore(snapshot: Snapshot) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Restore here"
+        panel.message = "Choose an empty folder for the restored files (use New Folder to make one, for example \u{201C}Restored \(snapshot.name)\u{201D})"
+        if panel.runModal() == .OK, let url = panel.url {
+            model.restore(snapshot: snapshot, into: url.path)
+        }
+    }
+}
+
+// MARK: - Set up a disk sheet
+
+struct PrepareDiskSheet: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedPath: String? = nil
+    @State private var newName: String = ""
+    @State private var busy = false
+    @State private var errorText: String = ""
+
+    private var candidates: [Volume] {
+        model.volumes.filter { !$0.isSystem && $0.mountPath.hasPrefix("/Volumes/") && $0.name != "Macintosh HD" }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Set up a backup disk")
+                .font(.title2.bold())
+            Text("1. Plug the USB stick in.   2. Pick it below.   3. Give it a name.   4. Click Set Up.")
+                .foregroundStyle(.secondary)
+
+            if candidates.isEmpty {
+                Text("No USB disks are plugged in right now. Plug one in and wait a few seconds, then click Set up again.")
+                    .padding(.vertical, 20)
+                    .foregroundStyle(.secondary)
+            } else {
+                List(selection: $selectedPath) {
+                    ForEach(candidates) { vol in
+                        HStack(spacing: 8) {
+                            Image(systemName: "externaldrive")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(vol.name)
+                                Text("\(vol.format) \u{00B7} \(volumeSize(vol.totalBytes)) total \u{00B7} \(volumeSize(vol.freeBytes)) free")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if vol.hasMarker {
+                                Text("already set up")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .tag(vol.id)
+                    }
+                }
+                .frame(minHeight: 150, maxHeight: 190)
+                .onChange(of: selectedPath) { value in
+                    if let path = value, let vol = candidates.first(where: { $0.id == path }) {
+                        newName = vol.name
+                    }
+                }
+
+                HStack {
+                    Text("Name for the disk:")
+                    TextField("USB stick", text: $newName)
+                        .frame(width: 220)
+                }
+                .disabled(selectedPath == nil)
+
+                Text("This renames the disk itself: it is the label you see next to the drive in Finder. Leave it alone if you already like the name.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !errorText.isEmpty {
+                Text(errorText)
+                    .font(.callout)
+                    .foregroundStyle(Color.red)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(busy ? "Setting up\u{2026}" : "Set Up This Disk") { prepare() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(selectedPath == nil || busy)
+            }
+        }
+        .padding(24)
+        .frame(width: 620)
+        .onAppear {
+            model.refreshVolumes()
+        }
+    }
+
+    private func prepare() {
+        guard let path = selectedPath, let vol = candidates.first(where: { $0.id == path }) else {
+            errorText = "Pick a disk from the list first."
+            return
+        }
+        let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty {
+            errorText = "Please give the disk a name."
+            return
+        }
+        if name.contains("/") || name.contains(":") {
+            errorText = "A disk name cannot contain / or :"
+            return
+        }
+
+        busy = true
+        errorText = ""
+
+        let token = vol.markerToken ?? UUID().uuidString
+        let oldName = vol.name
+        let startPath = vol.mountPath
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var failure: String? = nil
+            var finalPath = startPath
+            do {
+                if name != oldName {
+                    try DiskService.renameVolume(at: startPath, to: name)
+                    Thread.sleep(forTimeInterval: 1.5)
+                    finalPath = "/Volumes/" + name
+                }
+                try DiskService.writeMarker(in: finalPath, token: token)
+                let backups = URL(fileURLWithPath: finalPath).appendingPathComponent("Backups", isDirectory: true)
+                try FileManager.default.createDirectory(at: backups, withIntermediateDirectories: true)
+            } catch {
+                failure = error.localizedDescription
+            }
+
+            DispatchQueue.main.async {
+                busy = false
+                if let failure = failure {
+                    errorText = failure
+                    model.refreshVolumes()
+                    return
+                }
+                model.addJob(volumeName: name, token: token)
+                dismiss()
+            }
+        }
+    }
+}
