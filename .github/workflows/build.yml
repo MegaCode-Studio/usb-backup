@@ -1,0 +1,37 @@
+name: Build the app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Show the tools on this machine
+        run: |
+          sw_vers
+          swift --version
+
+      - name: Build the app
+        run: bash scripts/make-app.sh ${{ matrix.arch }}
+
+      - name: Save the app as a download
+        uses: actions/upload-artifact@v4
+        with:
+          name: USBBackup-${{ matrix.arch }}
+          path: build/USBBackup-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 30
