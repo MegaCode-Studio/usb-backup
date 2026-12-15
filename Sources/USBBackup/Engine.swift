@@ -23,6 +23,7 @@ struct BackupJob: Codable, Identifiable {
     var volumeName: String = ""
     var destinationFolder: String = "Backups"
     var copiesToKeep: Int = 3
+    var ejectWhenDone: Bool = true
     var sources: [SourceFolder] = []
     var excludes: [String] = [".DS_Store", ".Trashes", ".fseventsd", ".Spotlight-V100"]
     var createdAt: Date = Date()
@@ -31,7 +32,7 @@ struct BackupJob: Codable, Identifiable {
     var lastSucceeded: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case id, enabled, token, volumeName, destinationFolder, copiesToKeep
+        case id, enabled, token, volumeName, destinationFolder, copiesToKeep, ejectWhenDone
         case sources, excludes, createdAt, lastRun, lastResult, lastSucceeded
     }
 
@@ -47,6 +48,7 @@ struct BackupJob: Codable, Identifiable {
         volumeName = try container.decodeIfPresent(String.self, forKey: .volumeName) ?? ""
         destinationFolder = try container.decodeIfPresent(String.self, forKey: .destinationFolder) ?? "Backups"
         copiesToKeep = try container.decodeIfPresent(Int.self, forKey: .copiesToKeep) ?? 3
+        ejectWhenDone = try container.decodeIfPresent(Bool.self, forKey: .ejectWhenDone) ?? true
         sources = try container.decodeIfPresent([SourceFolder].self, forKey: .sources) ?? []
         excludes = try container.decodeIfPresent([String].self, forKey: .excludes)
             ?? [".DS_Store", ".Trashes", ".fseventsd", ".Spotlight-V100"]
@@ -350,6 +352,13 @@ enum BackupEngine {
     /// exFAT/FAT sticks never fail over them.
     static let dittoFlags = ["--norsrc", "--noextattr"]
 
+    /// Free space left on the disk that a path lives on.
+    static func freeSpace(atPath path: String) -> Int64? {
+        let url = URL(fileURLWithPath: path)
+        guard let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey]) else { return nil }
+        return values.volumeAvailableCapacity.map { Int64($0) }
+    }
+
     /// Total size in bytes of all the files inside a folder (used for the progress bar).
     static func sizeOfDirectory(atPath path: String) -> Int64 {
         let url = URL(fileURLWithPath: path)
@@ -420,29 +429,53 @@ enum BackupEngine {
 
         let today = SnapshotStore.todayName()
         let snapshotURL = rootURL.appendingPathComponent(today, isDirectory: true)
-        try? FileManager.default.createDirectory(at: snapshotURL, withIntermediateDirectories: true)
 
-        // Progress: how much has landed on the disk so far, compared with how much is being copied.
-        let startSize = sizeOfDirectory(atPath: snapshotURL.path)
-        let isRefresh = startSize > 0
+        LogFile.append("", to: logPath)
+        LogFile.append("=== \(Date()) backup of \(job.volumeName) into copy \(today) ===", to: logPath)
 
-        func reportProgress() {
-            if isRefresh {
-                onProgress(nil, "Updating today's copy...")
-                return
+        // Make room FIRST: remove any earlier (partial) attempt at today's copy,
+        // and delete the oldest copies, so the disk never has to hold more than
+        // copiesToKeep copies at any moment.
+        let keep = max(1, job.copiesToKeep)
+        var existing = SnapshotStore.list(on: volPath, job: job)
+        if let i = existing.firstIndex(where: { $0.name == today }) {
+            try? FileManager.default.removeItem(atPath: existing[i].path)
+            existing.remove(at: i)
+            LogFile.append("Removed the earlier copy of \(today)", to: logPath)
+        }
+        while existing.count > keep - 1 {
+            let oldest = existing.removeLast()
+            try? FileManager.default.removeItem(atPath: oldest.path)
+            LogFile.append("Deleted old copy \(oldest.name)", to: logPath)
+        }
+
+        // Is there room for a new copy? Fail fast rather than filling the disk.
+        if totalBytes > 0 {
+            let free = freeSpace(atPath: volPath) ?? 0
+            if free > 0 && free < totalBytes + 10_000_000 {
+                return BackupOutcome(
+                    ok: false,
+                    message: "Not enough room on the disk: the folders to copy add up to \(volumeSize(totalBytes)) but the disk has only \(volumeSize(free)) free. Use a bigger disk, choose smaller folders, or keep fewer copies."
+                )
             }
+        }
+
+        do {
+            try FileManager.default.createDirectory(at: snapshotURL, withIntermediateDirectories: true)
+        } catch {
+            return BackupOutcome(ok: false, message: "Could not create today's folder on the disk")
+        }
+
+        // Progress: how much has landed in today's folder so far, compared with how much is being copied.
+        func reportProgress() {
             if totalBytes <= 0 {
                 onProgress(nil, "Copying...")
                 return
             }
             let now = sizeOfDirectory(atPath: snapshotURL.path)
-            let done = max(0, now - startSize)
-            let fraction = min(1.0, Double(done) / Double(totalBytes))
-            onProgress(fraction, "\(volumeSize(done)) of \(volumeSize(totalBytes)) copied")
+            let fraction = min(1.0, Double(now) / Double(totalBytes))
+            onProgress(fraction, "\(volumeSize(now)) of \(volumeSize(totalBytes)) copied")
         }
-
-        LogFile.append("", to: logPath)
-        LogFile.append("=== \(Date()) backup of \(job.volumeName) into copy \(today) ===", to: logPath)
 
         let ditto = dittoPath()
         var failed = 0
@@ -470,31 +503,13 @@ enum BackupEngine {
             }
         }
 
-        // Throw away the oldest copies if there are now too many.
-        var removed = 0
-        let keep = max(1, job.copiesToKeep)
-        let all = SnapshotStore.list(on: volPath, job: job)
-        if all.count > keep {
-            for old in all.suffix(all.count - keep) {
-                do {
-                    try FileManager.default.removeItem(atPath: old.path)
-                    removed += 1
-                    LogFile.append("Deleted old copy \(old.name)", to: logPath)
-                } catch {
-                    LogFile.append("Could not delete old copy \(old.name): \(error.localizedDescription)", to: logPath)
-                }
-            }
-        }
         let remaining = SnapshotStore.list(on: volPath, job: job).count
 
         if failed == 0 {
             onProgress(1.0, totalBytes > 0 ? "Copied \(volumeSize(totalBytes))" : "Done")
             let foldersWord = copied == 1 ? "folder" : "folders"
             let copiesWord = remaining == 1 ? "copy" : "copies"
-            var message = "Saved copy \(today) of \(copied) \(foldersWord) - \(remaining) \(copiesWord) on the disk"
-            if removed > 0 {
-                message += " (oldest copy deleted)"
-            }
+            let message = "Saved copy \(today) of \(copied) \(foldersWord) - \(remaining) \(copiesWord) on the disk"
             return BackupOutcome(ok: true, message: message)
         }
         if copied == 0 {

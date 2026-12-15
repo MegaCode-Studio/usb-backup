@@ -321,15 +321,39 @@ struct JobDetail: View {
                 }
                 .frame(width: 260)
             }
-            Text("Each day the disk is plugged in, the app saves a fresh dated copy of your folders, for example Backups/2026-12-14/Documents. Older copies are never changed, so if you delete or overwrite something by mistake, plug the disk in and copy the file back from yesterday's (or last week's) copy. Plugging the disk in a second time on the same day tops up that day's copy: files are added or replaced, never removed. When the disk already has this many copies, the oldest one is deleted before the new one is made.")
+            Text("Each day the disk is plugged in, the app saves a fresh dated copy of your folders, for example Backups/2026-12-14/Documents. Older copies are never changed, so if you delete or overwrite something by mistake, plug the disk in and copy the file back from yesterday's (or last week's) copy. Plugging the disk in again on the same day replaces that day's copy with a fresh one. Before anything is copied, the oldest copies are deleted to make room, so the disk never holds more than the number you chose.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("Space: each copy is a full copy of the folders below, so the disk needs room for about \(job.copiesToKeep) of them.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            sizeLine(job)
         }
+    }
+
+    @ViewBuilder
+    private func sizeLine(_ job: BackupJob) -> some View {
+        if oneCopySize(job) > 0 {
+            if let vol = model.volume(forToken: job.token),
+               vol.totalBytes > 0,
+               neededSize(job) > vol.totalBytes {
+                Text("Your chosen folders add up to \(volumeSize(oneCopySize(job))). Keeping \(job.copiesToKeep) copies needs about \(volumeSize(neededSize(job))) - more than this \(volumeSize(vol.totalBytes)) disk holds. Lower the number of copies, choose smaller folders, or use a bigger disk.")
+                    .font(.callout)
+                    .foregroundStyle(Color.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Your chosen folders add up to \(volumeSize(oneCopySize(job))). Keeping \(job.copiesToKeep) copies needs about \(volumeSize(neededSize(job))).")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func oneCopySize(_ job: BackupJob) -> Int64 {
+        model.sourceSizes[job.id] ?? 0
+    }
+
+    private func neededSize(_ job: BackupJob) -> Int64 {
+        oneCopySize(job) * Int64(max(1, job.copiesToKeep))
     }
 
     private func folders(_ job: BackupJob) -> some View {
@@ -421,6 +445,13 @@ struct JobDetail: View {
                 }
                 .disabled(model.runningJobIDs.contains(job.id) || !model.isPluggedIn(token: job.token))
 
+                Button("Show log file") {
+                    NSWorkspace.shared.open(AppModel.logURL)
+                }
+                Spacer()
+            }
+
+            HStack(spacing: 14) {
                 Toggle("Notify me when finished", isOn: Binding(
                     get: { model.notifyOnFinish },
                     set: { model.setNotify($0) }
@@ -431,10 +462,14 @@ struct JobDetail: View {
                     set: { model.setLaunchAtLogin($0) }
                 ))
 
-                Button("Show log file") {
-                    NSWorkspace.shared.open(AppModel.logURL)
-                }
+                Toggle("Eject the disk when the backup finishes",
+                       isOn: model.binding(jobID: job.id, keyPath: \.ejectWhenDone, fallback: true))
             }
+
+            Text("With eject on, the app unmounts the disk after a successful backup so it is safe to unplug or undock. It only ejects after a successful backup. If something else is using the disk (a Finder window open on it, for example) the eject can fail - you'll be told to eject it by hand. Untick this if you want to look at the disk in Finder afterwards.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             if model.runningJobIDs.contains(job.id), let progress = model.progress[job.id] {
                 VStack(alignment: .leading, spacing: 4) {

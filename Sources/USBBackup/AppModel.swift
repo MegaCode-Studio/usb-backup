@@ -13,6 +13,7 @@ final class AppModel: ObservableObject {
     @Published var volumes: [Volume] = []
     @Published var runningJobIDs: Set<UUID> = []
     @Published var progress: [UUID: BackupProgress] = [:]
+    @Published var sourceSizes: [UUID: Int64] = [:]
     @Published var statusText: String = "Ready"
     @Published var logTail: [String] = []
     @Published var notifyOnFinish: Bool = true
@@ -21,6 +22,7 @@ final class AppModel: ObservableObject {
 
     private var started = false
     private var mountObserver: NSObjectProtocol?
+    private var sizeWorkItem: DispatchWorkItem?
 
     // MARK: Paths
 
@@ -48,6 +50,7 @@ final class AppModel: ObservableObject {
         watchForMounts()
         refreshLoginStatus()
         reloadLogTail()
+        scheduleSourceSizes()
 
         // If a backup disk is already plugged in when the app opens, back it up.
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
@@ -120,6 +123,7 @@ final class AppModel: ObservableObject {
             if let v = raw["volumeName"] as? String { job.volumeName = v }
             if let v = raw["destinationFolder"] as? String { job.destinationFolder = v }
             if let v = raw["copiesToKeep"] as? Int { job.copiesToKeep = v }
+            if let v = raw["ejectWhenDone"] as? Bool { job.ejectWhenDone = v }
             if let v = raw["lastResult"] as? String { job.lastResult = v }
             if let v = raw["lastSucceeded"] as? Bool { job.lastSucceeded = v }
             if let v = raw["createdAt"] as? Double { job.createdAt = Date(timeIntervalSinceReferenceDate: v) }
@@ -185,6 +189,34 @@ final class AppModel: ObservableObject {
         return SnapshotStore.list(on: vol.mountPath, job: job)
     }
 
+    // MARK: How big are the chosen folders?
+
+    func scheduleSourceSizes() {
+        sizeWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.refreshSourceSizes()
+        }
+        sizeWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: item)
+    }
+
+    func refreshSourceSizes() {
+        let snapshot = jobs
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var totals: [UUID: Int64] = [:]
+            for job in snapshot {
+                var total: Int64 = 0
+                for source in job.sources where FileManager.default.fileExists(atPath: source.path) {
+                    total += BackupEngine.sizeOfDirectory(atPath: source.path)
+                }
+                totals[job.id] = total
+            }
+            DispatchQueue.main.async {
+                self?.sourceSizes = totals
+            }
+        }
+    }
+
     // MARK: Jobs
 
     func addJob(volumeName: String, token: String) {
@@ -215,6 +247,7 @@ final class AppModel: ObservableObject {
         guard let index = jobs.firstIndex(where: { $0.id == id }) else { return }
         change(&jobs[index])
         save()
+        scheduleSourceSizes()
     }
 
     func removeJob(_ id: UUID) {
@@ -285,6 +318,46 @@ final class AppModel: ObservableObject {
                         body: outcome.message
                     )
                 }
+                // After a successful backup, eject the disk so it is safe to unplug.
+                if outcome.ok && job.ejectWhenDone {
+                    let path = volumePath ?? DiskService.mountedVolumes().first(where: { $0.markerToken == job.token })?.mountPath
+                    if let path = path {
+                        self.ejectInBackground(path, volumeName: job.volumeName)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ejects the disk, retrying a few times: Spotlight often pokes at a freshly
+    /// written disk for a few seconds, which makes the first eject attempt fail.
+    private func ejectInBackground(_ volumePath: String, volumeName: String) {
+        statusText = "Ejecting \(volumeName)..."
+        let logPath = self.logPath
+        DispatchQueue.global(qos: .utility).async {
+            var ejected = false
+            for attempt in 1...4 {
+                let out = ProcessRunner.run("/usr/sbin/diskutil", ["eject", volumePath])
+                if out.status == 0 {
+                    ejected = true
+                    LogFile.append("Ejected \(volumePath) - safe to unplug", to: logPath)
+                    break
+                }
+                LogFile.append("Eject attempt \(attempt) failed: \(out.output.trimmingCharacters(in: .whitespacesAndNewlines))", to: logPath)
+                Thread.sleep(forTimeInterval: 2.0)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if ejected {
+                    self.statusText = "Backup finished and \(volumeName) was ejected - safe to unplug."
+                } else {
+                    self.statusText = "Backup finished, but \(volumeName) could not be ejected - eject it by hand."
+                    if self.notifyOnFinish {
+                        Notifier.show(title: "USB Backup", body: "\(volumeName) could not be ejected - eject it by hand in Finder.")
+                    }
+                }
+                self.refreshVolumes()
+                self.reloadLogTail()
             }
         }
     }

@@ -25,6 +25,12 @@ While a copy is running the app shows a progress bar (percent, bytes copied of
 total), and it always shows a bar for how much of the disk is used and how much
 is free (with a red warning if less than 10% is left).
 
+After a successful backup the app ejects the disk (`diskutil eject`, retried up
+to 4 times in case Spotlight is still reading it) so it is safe to unplug or
+undock. Per-disk tick box "Eject the disk when the backup finishes" (on by
+default). If the eject fails the app says so in the status bar and asks you to
+eject by hand.
+
 ## Where things live
 
 | Thing | Where |
@@ -70,16 +76,17 @@ Each copy is made with macOS's built-in `/usr/bin/ditto --norsrc --noextattr`
 from each chosen folder into `Backups/<date>/<folder name>`. (`/usr/bin/rsync`
 is deliberately NOT used: on macOS 15 it is openrsync, which fails with
 `mkstempat ... No such file or directory` on deep folder trees.) The dated
-folder is created fresh per day, topped up on later runs that day, and pruned
-so at most `copiesToKeep` dated folders remain. Restoring is `ditto` from the
-dated folder into a folder you pick. The job only runs when the hidden marker
-file on the disk matches the token stored in the settings, so a different
-disk with the same name is never written to.
+folder is created fresh each day (a second run on the same day replaces it).
+Old copies are deleted BEFORE the new one starts, so peak space is
+`copiesToKeep` copies, never `copiesToKeep + 1`. The run also refuses to start
+unless the disk has room for the whole copy plus 10 MB, and says so. Restoring
+is `ditto` from the dated folder into a folder you pick. The job only runs when
+the hidden marker file on the disk matches the token stored in the settings,
+so a different disk with the same name is never written to.
 
-A same-day top-up merges: files are added or replaced, never removed. That is
-what you want in a backup, but it does mean the exclude list in older versions
-is no longer used (ditto has no exclude option), so `.DS_Store` and friends
-get copied too - they are tiny.
+The app also shows, per disk, how big the chosen folders are and what
+`copiesToKeep` copies will need, with a red warning if that is more than the
+disk holds.
 
 If the copy fails with "Operation not permitted", give the app Full Disk
 Access: System Settings > Privacy & Security > Full Disk Access > add
