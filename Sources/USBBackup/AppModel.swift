@@ -137,7 +137,9 @@ final class AppModel: ObservableObject {
     }
 
     func save() {
-        let config = AppConfig(jobs: jobs, notifyOnFinish: notifyOnFinish)
+        var config = AppConfig()
+        config.jobs = jobs
+        config.notifyOnFinish = notifyOnFinish
         do {
             try FileManager.default.createDirectory(at: AppModel.supportDirectory, withIntermediateDirectories: true)
             let encoder = JSONEncoder()
