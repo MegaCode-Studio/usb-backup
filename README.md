@@ -21,6 +21,10 @@ To get an old file back, plug the disk in and either use the **Restore this
 copy…** button in the app or open the disk in Finder and copy the file out of
 the dated folder. There is also a `READ ME - how to restore.txt` on the disk.
 
+While a copy is running the app shows a progress bar (percent, bytes copied of
+total), and it always shows a bar for how much of the disk is used and how much
+is free (with a red warning if less than 10% is left).
+
 ## Where things live
 
 | Thing | Where |

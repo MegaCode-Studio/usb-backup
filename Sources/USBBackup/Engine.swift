@@ -195,6 +195,36 @@ enum ProcessRunner {
             return -1
         }
     }
+
+    /// Like runLogged, but calls `watch` about once a second while the command runs
+    /// (used to update the progress bar during a copy).
+    static func runLoggedWatching(_ path: String, _ arguments: [String], logPath: String, watch: () -> Void) -> Int32 {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: logPath) {
+            fm.createFile(atPath: logPath, contents: nil)
+        }
+        guard let handle = FileHandle(forWritingAtPath: logPath) else { return -2 }
+        defer { try? handle.close() }
+        handle.seekToEndOfFile()
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = arguments
+        process.standardOutput = handle
+        process.standardError = handle
+        process.standardInput = FileHandle.nullDevice
+        do {
+            try process.run()
+            while process.isRunning {
+                watch()
+                Thread.sleep(forTimeInterval: 1.0)
+            }
+            process.waitUntilExit()
+            return process.terminationStatus
+        } catch {
+            return -1
+        }
+    }
 }
 
 enum LogFile {
@@ -303,6 +333,25 @@ enum BackupEngine {
         return "/usr/bin/rsync"
     }
 
+    /// Total size in bytes of all the files inside a folder (used for the progress bar).
+    static func sizeOfDirectory(atPath path: String) -> Int64 {
+        let url = URL(fileURLWithPath: path)
+        guard let enumerator = FileManager.default.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [],
+            errorHandler: nil
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let item as URL in enumerator {
+            if let values = try? item.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+               values.isRegularFile == true {
+                total += Int64(values.fileSize ?? 0)
+            }
+        }
+        return total
+    }
+
     static func arguments(source: String, destination: String, excludes: [String], removeExtras: Bool) -> [String] {
         var args: [String] = ["-a"]
         if removeExtras {
@@ -331,7 +380,8 @@ enum BackupEngine {
 
     /// Makes (or refreshes) today's copy on the disk, then deletes the oldest
     /// copies so that no more than `job.copiesToKeep` remain.
-    static func run(job: BackupJob, volumePath: String?, logPath: String) -> BackupOutcome {
+    /// `onProgress` is called with (fraction 0-1, or nil when it cannot be known) and a line of text.
+    static func run(job: BackupJob, volumePath: String?, logPath: String, onProgress: @escaping (Double?, String) -> Void = { _, _ in }) -> BackupOutcome {
         var resolved = volumePath
         if resolved == nil {
             resolved = DiskService.mountedVolumes().first(where: { $0.markerToken == job.token })?.mountPath
@@ -346,6 +396,12 @@ enum BackupEngine {
             return BackupOutcome(ok: false, message: "No folders have been chosen for this disk yet")
         }
 
+        onProgress(nil, "Working out how much there is to copy...")
+        var totalBytes: Int64 = 0
+        for source in job.sources where FileManager.default.fileExists(atPath: source.path) {
+            totalBytes += sizeOfDirectory(atPath: source.path)
+        }
+
         let rootURL = SnapshotStore.root(on: volPath, job: job)
         do {
             try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
@@ -356,6 +412,25 @@ enum BackupEngine {
         let today = SnapshotStore.todayName()
         let snapshotURL = rootURL.appendingPathComponent(today, isDirectory: true)
         try? FileManager.default.createDirectory(at: snapshotURL, withIntermediateDirectories: true)
+
+        // Progress: how much has landed on the disk so far, compared with how much is being copied.
+        let startSize = sizeOfDirectory(atPath: snapshotURL.path)
+        let isRefresh = startSize > 0
+
+        func reportProgress() {
+            if isRefresh {
+                onProgress(nil, "Updating today's copy...")
+                return
+            }
+            if totalBytes <= 0 {
+                onProgress(nil, "Copying...")
+                return
+            }
+            let now = sizeOfDirectory(atPath: snapshotURL.path)
+            let done = max(0, now - startSize)
+            let fraction = min(1.0, Double(done) / Double(totalBytes))
+            onProgress(fraction, "\(volumeSize(done)) of \(volumeSize(totalBytes)) copied")
+        }
 
         LogFile.append("", to: logPath)
         LogFile.append("=== \(Date()) backup of \(job.volumeName) into copy \(today) ===", to: logPath)
@@ -374,7 +449,9 @@ enum BackupEngine {
             let destination = snapshotURL.appendingPathComponent(folderName, isDirectory: true).path
             let args = arguments(source: source.path, destination: destination, excludes: job.excludes, removeExtras: true)
             LogFile.append("$ \(rsync) \(args.joined(separator: " "))", to: logPath)
-            let status = ProcessRunner.runLogged(rsync, args, logPath: logPath)
+            let status = ProcessRunner.runLoggedWatching(rsync, args, logPath: logPath) {
+                reportProgress()
+            }
             if status == 0 {
                 copied += 1
             } else {
@@ -401,6 +478,7 @@ enum BackupEngine {
         let remaining = SnapshotStore.list(on: volPath, job: job).count
 
         if failed == 0 {
+            onProgress(1.0, totalBytes > 0 ? "Copied \(volumeSize(totalBytes))" : "Done")
             let foldersWord = copied == 1 ? "folder" : "folders"
             let copiesWord = remaining == 1 ? "copy" : "copies"
             var message = "Saved copy \(today) of \(copied) \(foldersWord) - \(remaining) \(copiesWord) on the disk"

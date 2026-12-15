@@ -7,6 +7,31 @@ func volumeSize(_ bytes: Int64) -> String {
     return formatter.string(fromByteCount: bytes)
 }
 
+// A bar showing how much of the disk is used (coloured) and how much is free (grey).
+struct StorageBar: View {
+    let usedBytes: Int64
+    let totalBytes: Int64
+
+    private var usedFraction: Double {
+        guard totalBytes > 0 else { return 0 }
+        return min(1, max(0, Double(usedBytes) / Double(totalBytes)))
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.secondary.opacity(0.22))
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.accentColor)
+                    .frame(width: max(0, geo.size.width * CGFloat(usedFraction)))
+            }
+        }
+        .frame(height: 16)
+        .frame(maxWidth: 420)
+    }
+}
+
 // MARK: - Main window
 
 struct ContentView: View {
@@ -14,10 +39,24 @@ struct ContentView: View {
     @State private var showPrepareSheet = false
 
     var body: some View {
-        NavigationSplitView {
-            sidebar
-        } detail: {
-            detail
+        VStack(spacing: 0) {
+            NavigationSplitView {
+                sidebar
+            } detail: {
+                detail
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            Divider()
+            HStack {
+                Text(model.statusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
         }
         .sheet(isPresented: $showPrepareSheet) {
             PrepareDiskSheet()
@@ -34,7 +73,8 @@ struct ContentView: View {
                     JobRow(
                         job: job,
                         isRunning: model.runningJobIDs.contains(job.id),
-                        isPluggedIn: model.isPluggedIn(token: job.token)
+                        isPluggedIn: model.isPluggedIn(token: job.token),
+                        progress: model.progress[job.id]
                     )
                     .tag(job.id)
                 }
@@ -67,15 +107,29 @@ struct JobRow: View {
     let job: BackupJob
     let isRunning: Bool
     let isPluggedIn: Bool
+    let progress: BackupProgress?
 
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: isRunning ? "arrow.triangle.2.circlepath" : "externaldrive")
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(job.volumeName.isEmpty ? "Unnamed disk" : job.volumeName)
-                Text(isRunning ? "Copying..." : (isPluggedIn ? "Plugged in" : "Not plugged in"))
-                    .font(.caption)
-                    .foregroundStyle(isPluggedIn ? Color.green : Color.secondary)
+                if isRunning, let progress = progress, let fraction = progress.fraction {
+                    ProgressView(value: fraction)
+                        .controlSize(.small)
+                        .frame(width: 130)
+                    Text("\(Int(fraction * 100))% - \(progress.text)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if isRunning {
+                    Text("Copying...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(isPluggedIn ? "Plugged in" : "Not plugged in")
+                        .font(.caption)
+                        .foregroundStyle(isPluggedIn ? Color.green : Color.secondary)
+                }
             }
         }
     }
@@ -120,6 +174,8 @@ struct JobDetail: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     header(job)
+                    Divider()
+                    spaceSection(job)
                     Divider()
                     copiesSection(job)
                     Divider()
@@ -166,6 +222,56 @@ struct JobDetail: View {
             Text("To rename the disk, choose \u{201C}Set up a disk\u{2026}\u{201D} again and pick the same stick.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    private func usedBytes(_ volume: Volume) -> Int64 {
+        max(0, volume.totalBytes - volume.freeBytes)
+    }
+
+    private func freePercent(_ volume: Volume) -> Int {
+        guard volume.totalBytes > 0 else { return 0 }
+        return Int((Double(volume.freeBytes) / Double(volume.totalBytes) * 100).rounded())
+    }
+
+    private func spaceSection(_ job: BackupJob) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Space on this disk")
+                .font(.headline)
+            if let vol = model.volume(forToken: job.token), vol.totalBytes > 0 {
+                StorageBar(usedBytes: usedBytes(vol), totalBytes: vol.totalBytes)
+                HStack(spacing: 20) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 8, height: 8)
+                        Text("\(volumeSize(usedBytes(vol))) used")
+                            .font(.callout)
+                    }
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(Color.secondary.opacity(0.35))
+                            .frame(width: 8, height: 8)
+                        Text("\(volumeSize(vol.freeBytes)) free (\(freePercent(vol))%)")
+                            .font(.callout)
+                    }
+                }
+                .foregroundStyle(.secondary)
+
+                Text("Total \(volumeSize(vol.totalBytes)) \(vol.format.isEmpty ? "" : "\u{00B7} " + vol.format)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if freePercent(vol) < 10 {
+                    Text("Less than 10% is free. The next backup may run out of room - delete an old copy (lower the number of copies to keep) or use a bigger disk.")
+                        .font(.callout)
+                        .foregroundStyle(Color.red)
+                }
+            } else {
+                Text("Plug the disk in to see how much space is used and how much is left.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -331,6 +437,21 @@ struct JobDetail: View {
 
                 Button("Show log file") {
                     NSWorkspace.shared.open(AppModel.logURL)
+                }
+            }
+
+            if model.runningJobIDs.contains(job.id), let progress = model.progress[job.id] {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let fraction = progress.fraction {
+                        ProgressView(value: fraction)
+                            .frame(maxWidth: 320)
+                    } else {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Text(progress.text)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -520,13 +641,23 @@ struct PrepareDiskSheet: View {
 
         DispatchQueue.global(qos: .userInitiated).async {
             var failure: String? = nil
+            var renameProblem: String? = nil
             var finalPath = startPath
-            do {
-                if name != oldName {
+            var finalName = oldName
+
+            // Renaming is optional: if macOS refuses, carry on with the old name.
+            if name != oldName {
+                do {
                     try DiskService.renameVolume(at: startPath, to: name)
                     Thread.sleep(forTimeInterval: 1.5)
                     finalPath = "/Volumes/" + name
+                    finalName = name
+                } catch {
+                    renameProblem = "The disk is set up, but macOS would not rename it - it is still called \"\(oldName)\". You can rename it in Finder."
                 }
+            }
+
+            do {
                 try DiskService.writeMarker(in: finalPath, token: token)
                 let backups = URL(fileURLWithPath: finalPath).appendingPathComponent("Backups", isDirectory: true)
                 try FileManager.default.createDirectory(at: backups, withIntermediateDirectories: true)
@@ -541,7 +672,15 @@ struct PrepareDiskSheet: View {
                     model.refreshVolumes()
                     return
                 }
-                model.addJob(volumeName: name, token: token)
+                model.addJob(volumeName: finalName, token: token)
+                if let renameProblem = renameProblem {
+                    model.statusText = renameProblem
+                    if model.notifyOnFinish {
+                        Notifier.show(title: "Disk set up", body: renameProblem)
+                    }
+                } else {
+                    model.statusText = "Disk \"\(finalName)\" is ready."
+                }
                 dismiss()
             }
         }

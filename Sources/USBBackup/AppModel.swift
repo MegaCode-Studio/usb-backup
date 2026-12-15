@@ -3,10 +3,16 @@ import SwiftUI
 import AppKit
 import ServiceManagement
 
+struct BackupProgress {
+    let fraction: Double?
+    let text: String
+}
+
 final class AppModel: ObservableObject {
     @Published var jobs: [BackupJob] = []
     @Published var volumes: [Volume] = []
     @Published var runningJobIDs: Set<UUID> = []
+    @Published var progress: [UUID: BackupProgress] = [:]
     @Published var statusText: String = "Ready"
     @Published var logTail: [String] = []
     @Published var notifyOnFinish: Bool = true
@@ -187,6 +193,7 @@ final class AppModel: ObservableObject {
         guard !runningJobIDs.contains(jobID) else { return }
 
         runningJobIDs.insert(jobID)
+        progress[jobID] = BackupProgress(fraction: nil, text: "Starting...")
         statusText = "Saving a copy to \(job.volumeName)..."
 
         let logPath = self.logPath
@@ -196,11 +203,18 @@ final class AppModel: ObservableObject {
         )
 
         DispatchQueue.global(qos: .userInitiated).async {
-            let outcome = BackupEngine.run(job: job, volumePath: volumePath, logPath: logPath)
+            let outcome = BackupEngine.run(job: job, volumePath: volumePath, logPath: logPath) { fraction, text in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.progress[jobID] = BackupProgress(fraction: fraction, text: text)
+                    self.refreshVolumes()
+                }
+            }
             DispatchQueue.main.async { [weak self] in
                 ProcessInfo.processInfo.endActivity(activity)
                 guard let self = self else { return }
                 self.runningJobIDs.remove(jobID)
+                self.progress.removeValue(forKey: jobID)
                 if let index = self.jobs.firstIndex(where: { $0.id == jobID }) {
                     self.jobs[index].lastRun = Date()
                     self.jobs[index].lastSucceeded = outcome.ok
