@@ -66,15 +66,20 @@ bash scripts/make-app.sh "$(uname -m)"
 - `.github/workflows/build.yml` – builds both architectures on GitHub, ad-hoc
   signs, zips, uploads as artifacts.
 
-Each copy is made with `rsync -a --delete` from each chosen folder into
-`Backups/<date>/<folder name>`. The copy folder is created fresh per day and
-pruned so at most `copiesToKeep` dated folders remain. Restoring is
-`rsync -a` from the dated folder into a folder you pick. The job only runs
-when the hidden marker file on the disk matches the token stored in the
-settings, so a different disk with the same name is never written to.
+Each copy is made with macOS's built-in `/usr/bin/ditto --norsrc --noextattr`
+from each chosen folder into `Backups/<date>/<folder name>`. (`/usr/bin/rsync`
+is deliberately NOT used: on macOS 15 it is openrsync, which fails with
+`mkstempat ... No such file or directory` on deep folder trees.) The dated
+folder is created fresh per day, topped up on later runs that day, and pruned
+so at most `copiesToKeep` dated folders remain. Restoring is `ditto` from the
+dated folder into a folder you pick. The job only runs when the hidden marker
+file on the disk matches the token stored in the settings, so a different
+disk with the same name is never written to.
 
-`--delete` on a same-day refresh removes files that were deleted from the
-source during that day; older dated copies still have them.
+A same-day top-up merges: files are added or replaced, never removed. That is
+what you want in a backup, but it does mean the exclude list in older versions
+is no longer used (ditto has no exclude option), so `.DS_Store` and friends
+get copied too - they are tiny.
 
 If the copy fails with "Operation not permitted", give the app Full Disk
 Access: System Settings > Privacy & Security > Full Disk Access > add

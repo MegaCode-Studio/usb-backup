@@ -181,8 +181,6 @@ struct JobDetail: View {
                     Divider()
                     folders(job)
                     Divider()
-                    ignoredFiles(job)
-                    Divider()
                     restoreSection(job)
                     Divider()
                     activity(job)
@@ -286,7 +284,7 @@ struct JobDetail: View {
                 }
                 .frame(width: 260)
             }
-            Text("Each day the disk is plugged in, the app saves a fresh dated copy of your folders, for example Backups/2026-12-14/Documents. Older copies are never changed, so if you delete or overwrite something by mistake, plug the disk in and copy the file back from yesterday's (or last week's) copy. Plugging the disk in a second time on the same day just updates that day's copy. When the disk already has this many copies, the oldest one is deleted before the new one is made.")
+            Text("Each day the disk is plugged in, the app saves a fresh dated copy of your folders, for example Backups/2026-12-14/Documents. Older copies are never changed, so if you delete or overwrite something by mistake, plug the disk in and copy the file back from yesterday's (or last week's) copy. Plugging the disk in a second time on the same day tops up that day's copy: files are added or replaced, never removed. When the disk already has this many copies, the oldest one is deleted before the new one is made.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -334,45 +332,6 @@ struct JobDetail: View {
                 chooseFolders(for: job.id)
             } label: {
                 Label("Add folder\u{2026}", systemImage: "plus")
-            }
-        }
-    }
-
-    private func ignoredFiles(_ job: BackupJob) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("File names to skip")
-                .font(.headline)
-            Text("These are left out of the copy (macOS junk files). * works as a wildcard.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            ForEach(job.excludes, id: \.self) { pattern in
-                HStack {
-                    Text(pattern)
-                        .font(.system(.body, design: .monospaced))
-                    Spacer()
-                    Button {
-                        model.updateJob(job.id) { j in
-                            j.excludes.removeAll { $0 == pattern }
-                        }
-                    } label: {
-                        Image(systemName: "minus.circle")
-                    }
-                    .buttonStyle(.borderless)
-                }
-                .frame(maxWidth: 340)
-            }
-            HStack {
-                TextField("Add another name to skip", text: $newExclude)
-                    .frame(width: 220)
-                Button("Add") {
-                    let value = newExclude.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !value.isEmpty {
-                        model.updateJob(job.id) { j in
-                            if !j.excludes.contains(value) { j.excludes.append(value) }
-                        }
-                    }
-                    newExclude = ""
-                }
             }
         }
     }

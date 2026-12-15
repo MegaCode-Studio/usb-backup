@@ -325,13 +325,16 @@ struct BackupOutcome {
 }
 
 enum BackupEngine {
-    static func rsyncPath() -> String {
-        let candidates = ["/opt/homebrew/bin/rsync", "/usr/local/bin/rsync", "/usr/bin/rsync"]
-        for candidate in candidates where FileManager.default.isExecutableFile(atPath: candidate) {
-            return candidate
-        }
-        return "/usr/bin/rsync"
+    /// macOS's built-in copier. We deliberately do NOT use /usr/bin/rsync: on
+    /// macOS 15 it is "openrsync", which fails with "mkstempat ... No such file
+    /// or directory" on deep folder trees.
+    static func dittoPath() -> String {
+        "/usr/bin/ditto"
     }
+
+    /// ditto flags: skip resource forks and extended attributes so copies onto
+    /// exFAT/FAT sticks never fail over them.
+    static let dittoFlags = ["--norsrc", "--noextattr"]
 
     /// Total size in bytes of all the files inside a folder (used for the progress bar).
     static func sizeOfDirectory(atPath path: String) -> Int64 {
@@ -352,19 +355,11 @@ enum BackupEngine {
         return total
     }
 
-    static func arguments(source: String, destination: String, excludes: [String], removeExtras: Bool) -> [String] {
-        var args: [String] = ["-a"]
-        if removeExtras {
-            args.append("--delete")
-        }
-        for raw in excludes {
-            let pattern = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if pattern.isEmpty { continue }
-            args.append("--exclude")
-            args.append(pattern)
-        }
-        args.append(source.hasSuffix("/") ? source : source + "/")
-        args.append(destination.hasSuffix("/") ? destination : destination + "/")
+    /// Arguments for `ditto`: copy the contents of `source` into `destination`.
+    static func copyArguments(source: String, destination: String) -> [String] {
+        var args = dittoFlags
+        args.append(source)
+        args.append(destination)
         return args
     }
 
@@ -435,7 +430,7 @@ enum BackupEngine {
         LogFile.append("", to: logPath)
         LogFile.append("=== \(Date()) backup of \(job.volumeName) into copy \(today) ===", to: logPath)
 
-        let rsync = rsyncPath()
+        let ditto = dittoPath()
         var failed = 0
         var copied = 0
 
@@ -447,16 +442,17 @@ enum BackupEngine {
             }
             let folderName = destinationFolderName(for: source, in: job)
             let destination = snapshotURL.appendingPathComponent(folderName, isDirectory: true).path
-            let args = arguments(source: source.path, destination: destination, excludes: job.excludes, removeExtras: true)
-            LogFile.append("$ \(rsync) \(args.joined(separator: " "))", to: logPath)
-            let status = ProcessRunner.runLoggedWatching(rsync, args, logPath: logPath) {
+            try? FileManager.default.createDirectory(atPath: destination, withIntermediateDirectories: true)
+            let args = copyArguments(source: source.path, destination: destination)
+            LogFile.append("$ \(ditto) \(args.joined(separator: " "))", to: logPath)
+            let status = ProcessRunner.runLoggedWatching(ditto, args, logPath: logPath) {
                 reportProgress()
             }
             if status == 0 {
                 copied += 1
             } else {
                 failed += 1
-                LogFile.append("rsync finished with error code \(status)", to: logPath)
+                LogFile.append("ditto finished with error code \(status)", to: logPath)
             }
         }
 
@@ -499,16 +495,12 @@ enum BackupEngine {
         guard FileManager.default.fileExists(atPath: destinationPath, isDirectory: &isDirectory), isDirectory.boolValue else {
             return BackupOutcome(ok: false, message: "Choose a folder to restore into")
         }
-        let rsync = rsyncPath()
-        let args = [
-            "-a",
-            snapshot.path.hasSuffix("/") ? snapshot.path : snapshot.path + "/",
-            destinationPath.hasSuffix("/") ? destinationPath : destinationPath + "/"
-        ]
+        let ditto = dittoPath()
+        let args = copyArguments(source: snapshot.path, destination: destinationPath)
         LogFile.append("", to: logPath)
         LogFile.append("=== \(Date()) restore of copy \(snapshot.name) into \(destinationPath) ===", to: logPath)
-        LogFile.append("$ \(rsync) \(args.joined(separator: " "))", to: logPath)
-        let status = ProcessRunner.runLogged(rsync, args, logPath: logPath)
+        LogFile.append("$ \(ditto) \(args.joined(separator: " "))", to: logPath)
+        let status = ProcessRunner.runLogged(ditto, args, logPath: logPath)
         if status == 0 {
             return BackupOutcome(ok: true, message: "Restored copy \(snapshot.name) into \(destinationPath)")
         }
