@@ -60,6 +60,20 @@ struct BackupJob: Codable, Identifiable {
 struct AppConfig: Codable {
     var jobs: [BackupJob] = []
     var notifyOnFinish: Bool = true
+
+    enum CodingKeys: String, CodingKey {
+        case jobs, notifyOnFinish
+    }
+
+    init() {}
+
+    // Tolerant: a missing key just falls back to the default instead of
+    // throwing away the whole settings file.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        jobs = try container.decodeIfPresent([BackupJob].self, forKey: .jobs) ?? []
+        notifyOnFinish = try container.decodeIfPresent(Bool.self, forKey: .notifyOnFinish) ?? true
+    }
 }
 
 // MARK: - Disks

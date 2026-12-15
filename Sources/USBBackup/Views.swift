@@ -37,10 +37,11 @@ struct StorageBar: View {
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
     @State private var showPrepareSheet = false
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     var body: some View {
         VStack(spacing: 0) {
-            NavigationSplitView {
+            NavigationSplitView(columnVisibility: $columnVisibility) {
                 sidebar
             } detail: {
                 detail
@@ -67,20 +68,35 @@ struct ContentView: View {
     }
 
     private var sidebar: some View {
-        List(selection: $model.selectedJobID) {
-            Section("Backup disks") {
-                ForEach(model.jobs) { job in
-                    JobRow(
-                        job: job,
-                        isRunning: model.runningJobIDs.contains(job.id),
-                        isPluggedIn: model.isPluggedIn(token: job.token),
-                        progress: model.progress[job.id]
-                    )
-                    .tag(job.id)
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Backup disks")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 14)
+                .padding(.top, 12)
+                .padding(.bottom, 4)
+
+            if model.jobs.isEmpty {
+                Text("No disks set up yet")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 14)
+                Spacer()
+            } else {
+                List(selection: $model.selectedJobID) {
+                    ForEach(model.jobs) { job in
+                        JobRow(
+                            job: job,
+                            isRunning: model.runningJobIDs.contains(job.id),
+                            isPluggedIn: model.isPluggedIn(token: job.token),
+                            progress: model.progress[job.id]
+                        )
+                        .tag(job.id)
+                    }
                 }
+                .listStyle(.sidebar)
             }
         }
-        .listStyle(.sidebar)
         .frame(minWidth: 240)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -97,8 +113,10 @@ struct ContentView: View {
     private var detail: some View {
         if let id = model.selectedJobID, model.jobs.contains(where: { $0.id == id }) {
             JobDetail(jobID: id)
-        } else {
+        } else if model.jobs.isEmpty {
             WelcomeView(showPrepareSheet: $showPrepareSheet)
+        } else {
+            NoSelectionView()
         }
     }
 }
@@ -132,6 +150,25 @@ struct JobRow: View {
                 }
             }
         }
+    }
+}
+
+struct NoSelectionView: View {
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "sidebar.left")
+                .font(.system(size: 36))
+                .foregroundStyle(.secondary)
+            Text("Choose a disk")
+                .font(.title3)
+            Text("Your backup disks are listed in the sidebar on the left. Click one to see its settings, start a backup, or restore an old copy.")
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: 400)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

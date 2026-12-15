@@ -77,10 +77,63 @@ final class AppModel: ObservableObject {
     // MARK: Settings
 
     func load() {
-        guard let data = try? Data(contentsOf: AppModel.configURL) else { return }
-        guard let config = try? JSONDecoder().decode(AppConfig.self, from: data) else { return }
-        jobs = config.jobs
-        notifyOnFinish = config.notifyOnFinish
+        guard let data = try? Data(contentsOf: AppModel.configURL) else {
+            LogFile.append("No settings file at \(AppModel.configURL.path) yet", to: logPath)
+            return
+        }
+        do {
+            let config = try JSONDecoder().decode(AppConfig.self, from: data)
+            jobs = config.jobs
+            notifyOnFinish = config.notifyOnFinish
+            LogFile.append("Settings loaded: \(jobs.count) disk(s) configured", to: logPath)
+        } catch {
+            LogFile.append("Could not read the settings file: \(error)", to: logPath)
+            if let lenient = lenientConfig(from: data) {
+                jobs = lenient.jobs
+                notifyOnFinish = lenient.notifyOnFinish
+                LogFile.append("Read the settings file with the fallback reader instead: \(jobs.count) disk(s)", to: logPath)
+                statusText = "Settings loaded with the fallback reader"
+            } else {
+                LogFile.append("The fallback reader failed too", to: logPath)
+                statusText = "Could not read the settings file - open the log for details"
+                let bad = AppModel.supportDirectory.appendingPathComponent("config.unreadable.json")
+                try? FileManager.default.removeItem(at: bad)
+                try? data.write(to: bad)
+            }
+        }
+        if selectedJobID == nil {
+            selectedJobID = jobs.first?.id
+        }
+    }
+
+    /// A forgiving reader: pulls the disks out of the settings file field by
+    /// field, so one unexpected value cannot lose the whole list.
+    private func lenientConfig(from data: Data) -> AppConfig? {
+        guard let root = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any],
+              let rawJobs = root["jobs"] as? [[String: Any]] else { return nil }
+        var parsed: [BackupJob] = []
+        for raw in rawJobs {
+            var job = BackupJob()
+            if let v = raw["id"] as? String, let uuid = UUID(uuidString: v) { job.id = uuid }
+            if let v = raw["enabled"] as? Bool { job.enabled = v }
+            if let v = raw["token"] as? String { job.token = v }
+            if let v = raw["volumeName"] as? String { job.volumeName = v }
+            if let v = raw["destinationFolder"] as? String { job.destinationFolder = v }
+            if let v = raw["copiesToKeep"] as? Int { job.copiesToKeep = v }
+            if let v = raw["lastResult"] as? String { job.lastResult = v }
+            if let v = raw["lastSucceeded"] as? Bool { job.lastSucceeded = v }
+            if let v = raw["createdAt"] as? Double { job.createdAt = Date(timeIntervalSinceReferenceDate: v) }
+            if let v = raw["lastRun"] as? Double { job.lastRun = Date(timeIntervalSinceReferenceDate: v) }
+            if let rawSources = raw["sources"] as? [[String: Any]] {
+                job.sources = rawSources.compactMap { $0["path"] as? String }.map { SourceFolder(path: $0) }
+            }
+            if let rawExcludes = raw["excludes"] as? [String] { job.excludes = rawExcludes }
+            parsed.append(job)
+        }
+        var config = AppConfig()
+        config.jobs = parsed
+        if let v = root["notifyOnFinish"] as? Bool { config.notifyOnFinish = v }
+        return config
     }
 
     func save() {
