@@ -359,6 +359,17 @@ enum BackupEngine {
         return values.volumeAvailableCapacity.map { Int64($0) }
     }
 
+    /// Size of a folder OR a single file (used for the progress bar and the space estimate).
+    static func sizeOfItem(atPath path: String) -> Int64 {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir) else { return 0 }
+        if isDir.boolValue {
+            return sizeOfDirectory(atPath: path)
+        }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+    }
+
     /// Total size in bytes of all the files inside a folder (used for the progress bar).
     static func sizeOfDirectory(atPath path: String) -> Int64 {
         let url = URL(fileURLWithPath: path)
@@ -417,7 +428,7 @@ enum BackupEngine {
         onProgress(nil, "Working out how much there is to copy...")
         var totalBytes: Int64 = 0
         for source in job.sources where FileManager.default.fileExists(atPath: source.path) {
-            totalBytes += sizeOfDirectory(atPath: source.path)
+            totalBytes += sizeOfItem(atPath: source.path)
         }
 
         let rootURL = SnapshotStore.root(on: volPath, job: job)
@@ -482,14 +493,17 @@ enum BackupEngine {
         var copied = 0
 
         for source in job.sources {
-            if !FileManager.default.fileExists(atPath: source.path) {
-                LogFile.append("MISSING source folder: \(source.path)", to: logPath)
+            var isDir: ObjCBool = false
+            if !FileManager.default.fileExists(atPath: source.path, isDirectory: &isDir) {
+                LogFile.append("MISSING source: \(source.path)", to: logPath)
                 failed += 1
                 continue
             }
             let folderName = destinationFolderName(for: source, in: job)
-            let destination = snapshotURL.appendingPathComponent(folderName, isDirectory: true).path
-            try? FileManager.default.createDirectory(atPath: destination, withIntermediateDirectories: true)
+            let destination = snapshotURL.appendingPathComponent(folderName, isDirectory: isDir.boolValue).path
+            if isDir.boolValue {
+                try? FileManager.default.createDirectory(atPath: destination, withIntermediateDirectories: true)
+            }
             let args = copyArguments(source: source.path, destination: destination)
             LogFile.append("$ \(ditto) \(args.joined(separator: " "))", to: logPath)
             let status = ProcessRunner.runLoggedWatching(ditto, args, logPath: logPath) {

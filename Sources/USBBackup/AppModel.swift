@@ -207,7 +207,7 @@ final class AppModel: ObservableObject {
             for job in snapshot {
                 var total: Int64 = 0
                 for source in job.sources where FileManager.default.fileExists(atPath: source.path) {
-                    total += BackupEngine.sizeOfDirectory(atPath: source.path)
+                    total += BackupEngine.sizeOfItem(atPath: source.path)
                 }
                 totals[job.id] = total
             }
@@ -309,6 +309,9 @@ final class AppModel: ObservableObject {
                     self.jobs[index].lastResult = outcome.message
                 }
                 self.statusText = outcome.message
+                if !outcome.ok {
+                    LogFile.append("Backup did not finish: \(outcome.message)", to: logPath)
+                }
                 self.save()
                 self.refreshVolumes()
                 self.reloadLogTail()

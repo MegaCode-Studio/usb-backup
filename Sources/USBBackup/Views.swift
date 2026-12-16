@@ -361,7 +361,7 @@ struct JobDetail: View {
             Text("What should be copied to this disk?")
                 .font(.headline)
             if job.sources.isEmpty {
-                Text("Nothing chosen yet. Click \u{201C}Add folder\u{2026}\u{201D} and pick folders on this Mac, for example Documents or a project folder.")
+                Text("Nothing chosen yet. Click \u{201C}Add folder or file\u{2026}\u{201D} and pick folders or single files on this Mac.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -392,7 +392,7 @@ struct JobDetail: View {
             Button {
                 chooseFolders(for: job.id)
             } label: {
-                Label("Add folder\u{2026}", systemImage: "plus")
+                Label("Add folder or file\u{2026}", systemImage: "plus")
             }
         }
     }
@@ -522,15 +522,15 @@ struct JobDetail: View {
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
-    // -- choosing folders --
+    // -- choosing what to copy --
 
     private func chooseFolders(for jobID: UUID) {
         let panel = NSOpenPanel()
-        panel.canChooseFiles = false
+        panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         panel.prompt = "Add to backup"
-        panel.message = "Choose the folder(s) to copy to this disk"
+        panel.message = "Choose folders, or single files, to copy to this disk"
         if panel.runModal() == .OK {
             model.updateJob(jobID) { j in
                 for url in panel.urls {
