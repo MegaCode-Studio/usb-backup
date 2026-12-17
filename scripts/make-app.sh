@@ -6,7 +6,7 @@ set -euo pipefail
 ARCH="${1:-$(uname -m)}"
 DISPLAY_NAME="USB Backup"
 EXECUTABLE="USBBackup"
-VERSION="0.12.0"
+VERSION="0.12.1"
 BUILD_NUMBER="${GITHUB_RUN_NUMBER:-1}"
 
 echo "== Building $EXECUTABLE on $(uname -m) =="

@@ -373,7 +373,7 @@ final class AppModel: ObservableObject {
         let logPath = self.logPath
         DispatchQueue.global(qos: .utility).async {
             var ejected = false
-            for attempt in 1...4 {
+            for attempt in 1...8 {
                 let out = ProcessRunner.run("/usr/sbin/diskutil", ["eject", volumePath])
                 if out.status == 0 {
                     ejected = true

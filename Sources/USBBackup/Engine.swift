@@ -453,23 +453,35 @@ enum BackupEngine {
         let keep = max(1, job.copiesToKeep)
         var existing = SnapshotStore.list(on: volPath, job: job)
         if let i = existing.firstIndex(where: { $0.name == today }) {
-            try? FileManager.default.removeItem(atPath: existing[i].path)
+            do {
+                try FileManager.default.removeItem(atPath: existing[i].path)
+                LogFile.append("Removed the earlier copy of \(today)", to: logPath)
+            } catch {
+                LogFile.append("Could not remove the earlier copy of \(today): \(error.localizedDescription)", to: logPath)
+            }
             existing.remove(at: i)
-            LogFile.append("Removed the earlier copy of \(today)", to: logPath)
         }
         while existing.count > keep - 1 {
             let oldest = existing.removeLast()
-            try? FileManager.default.removeItem(atPath: oldest.path)
-            LogFile.append("Deleted old copy \(oldest.name)", to: logPath)
+            do {
+                try FileManager.default.removeItem(atPath: oldest.path)
+                LogFile.append("Deleted old copy \(oldest.name)", to: logPath)
+            } catch {
+                LogFile.append("Could not delete old copy \(oldest.name): \(error.localizedDescription)", to: logPath)
+            }
+        }
+        if let free = freeSpace(atPath: volPath) {
+            LogFile.append("Free space on the disk after making room: \(volumeSize(free))", to: logPath)
         }
 
         // Is there room for a new copy? Fail fast rather than filling the disk.
         if totalBytes > 0 {
             let free = freeSpace(atPath: volPath) ?? 0
-            if free > 0 && free < totalBytes + 10_000_000 {
+            let margin: Int64 = max(50_000_000, totalBytes / 50)
+            if free > 0 && free < totalBytes + margin {
                 return BackupOutcome(
                     ok: false,
-                    message: "Not enough room on the disk: the folders to copy add up to \(volumeSize(totalBytes)) but the disk has only \(volumeSize(free)) free. Use a bigger disk, choose smaller folders, or keep fewer copies. If Finder looks empty, plug the disk in, open the Trash and empty it - deleted files on a USB stick sit in a hidden folder on the stick."
+                    message: "Not enough room on the disk: the folders to copy add up to \(volumeSize(totalBytes)) and the disk has only \(volumeSize(free)) free (a little spare room is needed on top). Use a bigger disk, choose smaller folders, or keep fewer copies. If Finder looks empty, plug the disk in, open the Trash and empty it - deleted files on a USB stick sit in a hidden folder on the stick."
                 )
             }
         }
