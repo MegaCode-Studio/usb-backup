@@ -51,6 +51,7 @@ final class AppModel: ObservableObject {
         refreshLoginStatus()
         reloadLogTail()
         scheduleSourceSizes()
+        Notifier.requestPermission()
 
         // If a backup disk is already plugged in when the app opens, back it up.
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
@@ -238,8 +239,14 @@ final class AppModel: ObservableObject {
         if let uuid = volumeUUID, !uuid.isEmpty,
            let i = jobs.firstIndex(where: { $0.volumeUUID == uuid }) {
             adoptIndex = i
-        } else if let i = jobs.firstIndex(where: { $0.volumeUUID == nil && $0.volumeName == volumeName }) {
-            adoptIndex = i
+        }
+        if adoptIndex == nil {
+            // After a reformat the volume ID changes too. If exactly one stored
+            // entry has this disk's name, take that one over instead of adding another.
+            let sameName = jobs.filter { $0.volumeName == volumeName && $0.volumeUUID != volumeUUID }
+            if sameName.count == 1, let i = jobs.firstIndex(where: { $0.id == sameName[0].id }) {
+                adoptIndex = i
+            }
         }
         if let index = adoptIndex {
             jobs[index].token = token
@@ -278,9 +285,11 @@ final class AppModel: ObservableObject {
     func removeJob(_ id: UUID) {
         jobs.removeAll { $0.id == id }
         if selectedJobID == id {
-            selectedJobID = nil
+            selectedJobID = jobs.first?.id
         }
         save()
+        refreshVolumes()
+        scheduleSourceSizes()
     }
 
     func binding<T>(jobID: UUID, keyPath: WritableKeyPath<BackupJob, T>, fallback: T) -> Binding<T> {

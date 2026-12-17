@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import UserNotifications
 
 // MARK: - Settings model
 
@@ -468,7 +469,7 @@ enum BackupEngine {
             if free > 0 && free < totalBytes + 10_000_000 {
                 return BackupOutcome(
                     ok: false,
-                    message: "Not enough room on the disk: the folders to copy add up to \(volumeSize(totalBytes)) but the disk has only \(volumeSize(free)) free. Use a bigger disk, choose smaller folders, or keep fewer copies."
+                    message: "Not enough room on the disk: the folders to copy add up to \(volumeSize(totalBytes)) but the disk has only \(volumeSize(free)) free. Use a bigger disk, choose smaller folders, or keep fewer copies. If Finder looks empty, plug the disk in, open the Trash and empty it - deleted files on a USB stick sit in a hidden folder on the stick."
                 )
             }
         }
@@ -564,14 +565,19 @@ enum BackupEngine {
 // MARK: - Notifications
 
 enum Notifier {
-    static func show(title: String, body: String) {
-        let script = "display notification \"\(escape(body))\" with title \"\(escape(title))\""
-        _ = ProcessRunner.run("/usr/bin/osascript", ["-e", script])
+    // Ask once for permission to show notifications (the system prompt appears
+    // the first time the app runs).
+    static func requestPermission() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
-    private static func escape(_ text: String) -> String {
-        text
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
+    // Uses the proper macOS notification API. (The old version ran osascript,
+    // which made notifications come from "Script Editor" and popped that app open.)
+    static func show(title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
     }
 }

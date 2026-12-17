@@ -96,6 +96,15 @@ struct ContentView: View {
                 }
                 .listStyle(.sidebar)
             }
+
+            Divider()
+            Button {
+                showPrepareSheet = true
+            } label: {
+                Label("Set up a disk\u{2026}", systemImage: "plus")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
         }
         .frame(minWidth: 240)
         .toolbar {
@@ -113,10 +122,8 @@ struct ContentView: View {
     private var detail: some View {
         if let id = model.selectedJobID, model.jobs.contains(where: { $0.id == id }) {
             JobDetail(jobID: id)
-        } else if model.jobs.isEmpty {
-            WelcomeView(showPrepareSheet: $showPrepareSheet)
         } else {
-            NoSelectionView()
+            WelcomeView(showPrepareSheet: $showPrepareSheet, hasDisks: !model.jobs.isEmpty)
         }
     }
 }
@@ -174,15 +181,18 @@ struct NoSelectionView: View {
 
 struct WelcomeView: View {
     @Binding var showPrepareSheet: Bool
+    let hasDisks: Bool
 
     var body: some View {
         VStack(spacing: 14) {
-            Image(systemName: "externaldrive.badge.plus")
+            Image(systemName: hasDisks ? "sidebar.left" : "externaldrive.badge.plus")
                 .font(.system(size: 48))
                 .foregroundStyle(.secondary)
-            Text("No disk selected")
+            Text(hasDisks ? "Choose a disk" : "No disks set up yet")
                 .font(.title3)
-            Text("Plug in a USB stick, click \u{201C}Set up a disk\u{2026}\u{201D} and give it a name. The app writes a small hidden marker file to the stick so it can recognise it every time it is plugged in.")
+            Text(hasDisks
+                 ? "Click your backup disk in the list on the left to see its settings. Or add another disk with the button below."
+                 : "Plug in a USB stick, click \u{201C}Set up a disk\u{2026}\u{201D} and give it a name. The app writes a small hidden marker file to the stick so it can recognise it every time it is plugged in.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: 420)
