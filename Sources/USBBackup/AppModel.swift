@@ -121,6 +121,7 @@ final class AppModel: ObservableObject {
             if let v = raw["enabled"] as? Bool { job.enabled = v }
             if let v = raw["token"] as? String { job.token = v }
             if let v = raw["volumeName"] as? String { job.volumeName = v }
+            if let v = raw["volumeUUID"] as? String { job.volumeUUID = v }
             if let v = raw["destinationFolder"] as? String { job.destinationFolder = v }
             if let v = raw["copiesToKeep"] as? Int { job.copiesToKeep = v }
             if let v = raw["ejectWhenDone"] as? Bool { job.ejectWhenDone = v }
@@ -219,18 +220,42 @@ final class AppModel: ObservableObject {
 
     // MARK: Jobs
 
-    func addJob(volumeName: String, token: String) {
+    func addJob(volumeName: String, token: String, volumeUUID: String?) {
         if let index = jobs.firstIndex(where: { $0.token == token }) {
             jobs[index].volumeName = volumeName
+            if let volumeUUID = volumeUUID { jobs[index].volumeUUID = volumeUUID }
             selectedJobID = jobs[index].id
             save()
             refreshVolumes()
             writeReadMe(for: jobs[index])
             return
         }
+
+        // Re-use an existing entry for the same physical disk. This happens when
+        // the disk was cleared out (deleting its hidden marker file), so a new
+        // token had to be made - we adopt the old entry instead of adding a duplicate.
+        var adoptIndex: Int? = nil
+        if let uuid = volumeUUID, !uuid.isEmpty,
+           let i = jobs.firstIndex(where: { $0.volumeUUID == uuid }) {
+            adoptIndex = i
+        } else if let i = jobs.firstIndex(where: { $0.volumeUUID == nil && $0.volumeName == volumeName }) {
+            adoptIndex = i
+        }
+        if let index = adoptIndex {
+            jobs[index].token = token
+            jobs[index].volumeName = volumeName
+            if let uuid = volumeUUID { jobs[index].volumeUUID = uuid }
+            selectedJobID = jobs[index].id
+            save()
+            refreshVolumes()
+            writeReadMe(for: jobs[index])
+            return
+        }
+
         var job = BackupJob()
         job.token = token
         job.volumeName = volumeName
+        job.volumeUUID = volumeUUID
         jobs.append(job)
         selectedJobID = job.id
         save()

@@ -21,6 +21,7 @@ struct BackupJob: Codable, Identifiable {
     var enabled: Bool = true
     var token: String = UUID().uuidString
     var volumeName: String = ""
+    var volumeUUID: String? = nil
     var destinationFolder: String = "Backups"
     var copiesToKeep: Int = 3
     var ejectWhenDone: Bool = true
@@ -32,7 +33,7 @@ struct BackupJob: Codable, Identifiable {
     var lastSucceeded: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case id, enabled, token, volumeName, destinationFolder, copiesToKeep, ejectWhenDone
+        case id, enabled, token, volumeName, volumeUUID, destinationFolder, copiesToKeep, ejectWhenDone
         case sources, excludes, createdAt, lastRun, lastResult, lastSucceeded
     }
 
@@ -46,6 +47,7 @@ struct BackupJob: Codable, Identifiable {
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         token = try container.decodeIfPresent(String.self, forKey: .token) ?? UUID().uuidString
         volumeName = try container.decodeIfPresent(String.self, forKey: .volumeName) ?? ""
+        volumeUUID = try container.decodeIfPresent(String.self, forKey: .volumeUUID)
         destinationFolder = try container.decodeIfPresent(String.self, forKey: .destinationFolder) ?? "Backups"
         copiesToKeep = try container.decodeIfPresent(Int.self, forKey: .copiesToKeep) ?? 3
         ejectWhenDone = try container.decodeIfPresent(Bool.self, forKey: .ejectWhenDone) ?? true

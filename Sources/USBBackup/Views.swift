@@ -201,6 +201,7 @@ struct JobDetail: View {
     @EnvironmentObject var model: AppModel
     let jobID: UUID
     @State private var newExclude: String = ""
+    @State private var showRemoveConfirm: Bool = false
 
     private var job: BackupJob? {
         model.jobs.first(where: { $0.id == jobID })
@@ -224,6 +225,14 @@ struct JobDetail: View {
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .alert("Remove this disk from the list?", isPresented: $showRemoveConfirm) {
+                Button("Remove", role: .destructive) {
+                    model.removeJob(jobID)
+                }
+                Button("Cancel", role: .cancel) { }
+            } message: {
+                Text("This only removes the entry from the app's list. Nothing on the disk itself is deleted.")
             }
         } else {
             Text("This disk is no longer in the list.")
@@ -497,6 +506,15 @@ struct JobDetail: View {
             }
 
             logBox
+
+            HStack(spacing: 10) {
+                Button("Remove this disk from the list") {
+                    showRemoveConfirm = true
+                }
+                Text("Removes an old or duplicate entry from the sidebar. Nothing on the disk is touched.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -703,7 +721,7 @@ struct PrepareDiskSheet: View {
                     model.refreshVolumes()
                     return
                 }
-                model.addJob(volumeName: finalName, token: token)
+                model.addJob(volumeName: finalName, token: token, volumeUUID: vol.uuid.isEmpty ? nil : vol.uuid)
                 if let renameProblem = renameProblem {
                     model.statusText = renameProblem
                     if model.notifyOnFinish {
