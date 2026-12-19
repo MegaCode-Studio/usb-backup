@@ -79,10 +79,29 @@ is deliberately NOT used: on macOS 15 it is openrsync, which fails with
 folder is created fresh each day (a second run on the same day replaces it).
 Old copies are deleted BEFORE the new one starts, so peak space is
 `copiesToKeep` copies, never `copiesToKeep + 1`. The run also refuses to start
-unless the disk has room for the whole copy plus 10 MB, and says so. Restoring
-is `ditto` from the dated folder into a folder you pick. The job only runs when
-the hidden marker file on the disk matches the token stored in the settings,
-so a different disk with the same name is never written to.
+unless the disk has room for the whole copy plus a little spare, and says so
+(including the tip about the hidden Trash on the stick). Restoring is `ditto`
+from the dated folder into a folder you pick. The job only runs when the
+hidden marker file on the disk matches the token stored in the settings, so a
+different disk with the same name is never written to.
+
+Some USB sticks are formatted exFAT/FAT, which cannot store every file name a
+Mac can (for example names containing `:`, `*`, `?`, `<`, `>`, `|`, `"`, `\`,
+or names that end in a space or a dot, and links/aliases are not stored at
+all). When that happens `ditto` reports `Invalid argument` for the file and
+used to fail the whole folder. Since 0.13.0 the app recovers: after a failed
+copy it finds the files that did not land on the disk and copies them again,
+saving the awkward ones under a safe, adjusted name (for example a `:` becomes
+`-`). It logs each one as `Copied "<name>" (... saved as "<new name>")` so you
+can see exactly what was adjusted. Some files are also stored compressed on the Mac (the `com.apple.decmpfs`
+attribute) - typically older text files restored from an old backup. `ditto`
+cannot put those onto an exFAT stick and reports `Invalid argument`. The app
+now detects that and copies the file's contents directly, so compressed text
+files land on the stick as normal, readable files.
+
+If a file still cannot be copied for another
+reason, the app retries once and then lists the file in the log and marks the
+backup incomplete.
 
 The app also shows, per disk, how big the chosen folders are and what
 `copiesToKeep` copies will need, with a red warning if that is more than the
