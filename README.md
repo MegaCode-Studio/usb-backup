@@ -110,3 +110,15 @@ disk holds.
 If the copy fails with "Operation not permitted", give the app Full Disk
 Access: System Settings > Privacy & Security > Full Disk Access > add
 USB Backup.
+
+## v0.14.0 - smaller backups, tidy log
+
+- Folder copies now skip **regenerable junk** (`.cache`, `.npm`, `.local`,
+  plus the older `.Trashes`, `.Spotlight-V100`, `.fseventsd`, `.DS_Store` and
+  `._*` sidecar files). Caches and logs are not real data - they rebuild
+  themselves - and they were what made the USB stick fill up and fail. The log
+  says exactly what was skipped and how much space that saved.
+- The **log can no longer grow forever**. Once `USBBackup.log` passes 512 KB it
+  is moved to `USBBackup.log.old` and a fresh log starts. There is also a
+  **Clear log** button next to "Show log file" on each disk's Activity tab -
+  it moves the current log to `USBBackup.log.old` and starts fresh.

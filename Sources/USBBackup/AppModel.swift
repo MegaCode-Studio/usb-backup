@@ -105,8 +105,27 @@ final class AppModel: ObservableObject {
                 try? data.write(to: bad)
             }
         }
+        migrateExcludesIfNeeded()
         if selectedJobID == nil {
             selectedJobID = jobs.first?.id
+        }
+    }
+
+    /// 0.14.0: automatically add the regenerable-junk exclusions to disks that
+    /// were set up by an older version, so existing backups also skip caches,
+    /// npm logs and per-user state.
+    private func migrateExcludesIfNeeded() {
+        let regenerable = [".cache", ".npm", ".local"]
+        var changed = false
+        for i in jobs.indices {
+            for name in regenerable where !jobs[i].excludes.contains(name) {
+                jobs[i].excludes.append(name)
+                changed = true
+            }
+        }
+        if changed {
+            save()
+            LogFile.append("Added regenerable-file exclusions (.cache, .npm, .local) to existing disk(s)", to: logPath)
         }
     }
 
@@ -423,6 +442,14 @@ final class AppModel: ObservableObject {
 
     func reloadLogTail() {
         logTail = LogFile.tail(of: logPath, lines: 120)
+    }
+
+    /// Empties the log (the old copy is kept as USBBackup.log.old).
+    func clearLog() {
+        LogFile.clear(to: logPath)
+        LogFile.append("Log cleared.", to: logPath)
+        statusText = "Log cleared - the previous log is kept as USBBackup.log.old"
+        reloadLogTail()
     }
 
     // MARK: Login item

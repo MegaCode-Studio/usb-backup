@@ -27,7 +27,7 @@ struct BackupJob: Codable, Identifiable {
     var copiesToKeep: Int = 3
     var ejectWhenDone: Bool = true
     var sources: [SourceFolder] = []
-    var excludes: [String] = [".DS_Store", ".Trashes", ".fseventsd", ".Spotlight-V100"]
+    var excludes: [String] = [".DS_Store", ".Trashes", ".fseventsd", ".Spotlight-V100", ".cache", ".npm", ".local"]
     var createdAt: Date = Date()
     var lastRun: Date? = nil
     var lastResult: String? = nil
@@ -54,7 +54,7 @@ struct BackupJob: Codable, Identifiable {
         ejectWhenDone = try container.decodeIfPresent(Bool.self, forKey: .ejectWhenDone) ?? true
         sources = try container.decodeIfPresent([SourceFolder].self, forKey: .sources) ?? []
         excludes = try container.decodeIfPresent([String].self, forKey: .excludes)
-            ?? [".DS_Store", ".Trashes", ".fseventsd", ".Spotlight-V100"]
+            ?? [".DS_Store", ".Trashes", ".fseventsd", ".Spotlight-V100", ".cache", ".npm", ".local"]
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         lastRun = try container.decodeIfPresent(Date.self, forKey: .lastRun)
         lastResult = try container.decodeIfPresent(String.self, forKey: .lastResult)
@@ -192,6 +192,7 @@ enum ProcessRunner {
 
     /// Runs a long command (rsync) with all of its output appended to the log file.
     static func runLogged(_ path: String, _ arguments: [String], logPath: String) -> Int32 {
+        LogFile.rotateIfNeeded(to: logPath)
         let fm = FileManager.default
         if !fm.fileExists(atPath: logPath) {
             fm.createFile(atPath: logPath, contents: nil)
@@ -218,6 +219,7 @@ enum ProcessRunner {
     /// Like runLogged, but calls `watch` about once a second while the command runs
     /// (used to update the progress bar during a copy).
     static func runLoggedWatching(_ path: String, _ arguments: [String], logPath: String, watch: () -> Void) -> Int32 {
+        LogFile.rotateIfNeeded(to: logPath)
         let fm = FileManager.default
         if !fm.fileExists(atPath: logPath) {
             fm.createFile(atPath: logPath, contents: nil)
@@ -247,7 +249,13 @@ enum ProcessRunner {
 }
 
 enum LogFile {
+    /// The log is kept small automatically: once it passes this size it is
+    /// moved to "USBBackup.log.old" and a fresh log is started.
+    static let maxSize: Int64 = 512 * 1024
+    static let oldExtension = ".old"
+
     static func append(_ line: String, to path: String) {
+        rotateIfNeeded(to: path)
         let fm = FileManager.default
         if !fm.fileExists(atPath: path) {
             fm.createFile(atPath: path, contents: nil)
@@ -258,6 +266,30 @@ enum LogFile {
             handle.write(data)
         }
         try? handle.close()
+    }
+
+    /// If the log file has grown past `maxSize`, move it aside to
+    /// "<name>.old" and start a fresh log, so it never becomes huge.
+    static func rotateIfNeeded(to path: String) {
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value,
+              size > maxSize else { return }
+        let old = path + oldExtension
+        try? fm.removeItem(atPath: old)
+        try? fm.moveItem(atPath: path, toPath: old)
+    }
+
+    /// Empties the log for the user. The old contents are kept in
+    /// "<name>.old" so nothing is lost, then a fresh log starts.
+    static func clear(to path: String) {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: path) {
+            let old = path + oldExtension
+            try? fm.removeItem(atPath: old)
+            try? fm.moveItem(atPath: path, toPath: old)
+        }
+        fm.createFile(atPath: path, contents: nil)
     }
 
     static func tail(of path: String, lines: Int) -> [String] {
@@ -476,97 +508,141 @@ enum BackupEngine {
         return true
     }
 
-    /// After ditto has failed on a folder, walk the source and copy whatever is
-    /// missing into the destination. Files whose names the disk cannot store are
-    /// saved under a safe name instead, so the backup can still complete.
-    static func repairMissingFiles(source: String, destination: String, logPath: String)
-        -> (recovered: Int, renamed: Int, stillMissing: [String]) {
-        var recovered = 0
-        var renamed = 0
-        var stillMissing: [String] = []
+    /// Results of copying one folder, file by file.
+    struct FolderCopyResult {
+        var copiedFiles = 0
+        var skippedBytes: Int64 = 0
+        var skippedItems: [String] = []
+        var failed: [String] = []
+    }
+
+    /// True for names that are regeneration junk (caches, logs, per-user state,
+    /// macOS sidecar files). They are not worth backing up - they waste space on
+    /// the USB stick and are often locked or being rewritten while the copy runs,
+    /// which is what used to fail the whole backup.
+    static func isRegenerable(name: String) -> Bool {
+        name == ".cache" || name == ".npm" || name == ".local"
+            || name == ".Trashes" || name == ".Spotlight-V100"
+            || name == ".fseventsd" || name == ".DS_Store"
+            || name.hasPrefix("._")
+    }
+
+    /// Copies one file. Tries a normal copy first; if the file is stored
+    /// compressed on the Mac (or otherwise refuses a normal copy), falls back
+    /// to a byte-for-byte copy, which always produces a normal readable file.
+    static func copyOne(name rel: String, from sourcePath: String, finalName: String, relDirs: String,
+                        destination: String, note: String, logPath: String) -> Bool {
+        let fm = FileManager.default
+        let destDir = URL(fileURLWithPath: destination).appendingPathComponent(relDirs, isDirectory: true)
+        try? fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+        let destFile = destDir.appendingPathComponent(finalName, isDirectory: false).path
+        if fm.fileExists(atPath: destFile) { return true } // already there
+        var ok = false
+        do {
+            try fm.copyItem(atPath: sourcePath, toPath: destFile)
+            ok = true
+        } catch {
+            ok = copyBytes(from: sourcePath, to: destFile)
+        }
+        if ok && !note.isEmpty {
+            LogFile.append("Copied \"\(rel)\"\(note)", to: logPath)
+        }
+        return ok
+    }
+
+    /// Copies a folder one file at a time, skipping regenerable junk so the
+    /// backup stays small and a busy cache file cannot fail the whole run.
+    /// Files the disk cannot store under their own name get a safe name;
+    /// compressed files are copied byte-for-byte.
+    static func copyFolderContents(source: String, destination: String, excludes: [String],
+                                   logPath: String, onProgress: () -> Void = {}) -> FolderCopyResult {
+        var result = FolderCopyResult()
         let fm = FileManager.default
         let base = URL(fileURLWithPath: source)
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey]
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey, .fileSizeKey]
         guard let enumerator = fm.enumerator(at: base, includingPropertiesForKeys: keys, options: []) else {
-            return (recovered, renamed, [source])
+            result.failed.append(source)
+            return result
         }
+        var skippedNested = 0
+        var sinceProgress = 0
+        func tick() {
+            sinceProgress += 1
+            if sinceProgress >= 64 {
+                sinceProgress = 0
+                onProgress()
+            }
+        }
+
         for case let item as URL in enumerator {
-            guard let values = try? item.resourceValues(forKeys: Set(keys)) else { continue }
-            let isLink = values.isSymbolicLink ?? false
-            let isFile = values.isRegularFile ?? false
-            if !isLink && !isFile { continue } // directories have nothing to copy
-
+            let name = item.lastPathComponent
             let rel = String(item.path.dropFirst(base.path.count + 1))
-            let rawName = (item.path as NSString).lastPathComponent
-            let relDirs = (rel as NSString).deletingLastPathComponent
+            let isTopLevel = !rel.contains("/")
+            guard let values = try? item.resourceValues(forKeys: Set(keys)) else { continue }
+            let isDir = values.isDirectory ?? false
 
-            var copyFrom = item.path
-            var note = ""
-            if isLink {
-                // exFAT sticks cannot store symlinks/aliases; copy what the link points to.
-                if let target = try? fm.destinationOfSymbolicLink(atPath: item.path) {
-                    copyFrom = target
-                    note = " (it is a link; saved the file it points to)"
+            // Skip regenerable junk (and anything the user listed in Excludes).
+            if isRegenerable(name: name) || excludes.contains(name) {
+                if isDir {
+                    enumerator.skipDescendants()
+                    let size = isTopLevel ? sizeOfDirectory(atPath: item.path) : 0
+                    result.skippedItems.append("\"\(name)\""
+                        + (isTopLevel ? " (\(volumeSize(size)))" : ""))
+                    if isTopLevel { result.skippedBytes += size }
+                } else if isTopLevel, let fs = values.fileSize {
+                    result.skippedBytes += Int64(fs)
+                    result.skippedItems.append("\"\(name)\" (\(volumeSize(Int64(fs))))")
                 } else {
-                    stillMissing.append(item.path)
-                    continue
-                }
-            }
-
-            var finalName = rawName
-            if nameNeedsWorkaround(rawName) {
-                finalName = safeName(for: rawName)
-                note = note.isEmpty
-                    ? " (its name cannot be stored on this disk; saved as \"\(finalName)\")"
-                    : "\(note); saved as \"\(finalName)\""
-            }
-
-            let destDir = URL(fileURLWithPath: destination)
-                .appendingPathComponent(relDirs, isDirectory: true)
-            try? fm.createDirectory(at: destDir, withIntermediateDirectories: true)
-            let destFile = destDir.appendingPathComponent(finalName, isDirectory: false).path
-
-            // Only copy when the file is missing or still sits there empty.
-            let needsCopy: Bool
-            if fm.fileExists(atPath: destFile) {
-                let srcSize = sizeOfItem(atPath: copyFrom)
-                let dstSize = sizeOfItem(atPath: destFile)
-                needsCopy = (srcSize > 0 && dstSize == 0)
-            } else {
-                needsCopy = true
-            }
-            if !needsCopy { continue }
-
-            let result = ProcessRunner.run(dittoPath(), copyArguments(source: copyFrom, destination: destFile))
-            if result.status == 0 {
-                recovered += 1
-                if !note.isEmpty {
-                    renamed += 1
-                    LogFile.append("Copied \"\(rel)\"\(note)", to: logPath)
+                    skippedNested += 1
                 }
                 continue
             }
-            let trimmed = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                LogFile.append(trimmed, to: logPath)
-            }
-            // ditto can fail on files that are stored compressed on the Mac
-            // ("com.apple.decmpfs") when the destination is an exFAT/FAT stick.
-            // Fall back to a plain byte-for-byte copy, which decompresses as it
-            // goes and saves a normal file on the stick.
-            if copyBytes(from: copyFrom, to: destFile) {
-                recovered += 1
-                if !note.isEmpty {
-                    renamed += 1
-                    LogFile.append("Copied \"\(rel)\"\(note)", to: logPath)
+
+            if values.isSymbolicLink ?? false {
+                // exFAT sticks cannot store symlinks/aliases; copy what the link points to.
+                if let target = try? fm.destinationOfSymbolicLink(atPath: item.path) {
+                    let relDirs = (rel as NSString).deletingLastPathComponent
+                    if copyOne(name: rel, from: target, finalName: name, relDirs: relDirs,
+                               destination: destination,
+                               note: " (it is a link; saved the file it points to)", logPath: logPath) {
+                        result.copiedFiles += 1
+                    } else {
+                        result.failed.append(item.path)
+                    }
                 } else {
-                    LogFile.append("Copied \"\(rel)\" directly (it is stored compressed on the Mac; saved as a normal file)", to: logPath)
+                    result.failed.append(item.path)
                 }
-            } else {
-                stillMissing.append(item.path)
+                tick()
+                continue
             }
+
+            if !(values.isRegularFile ?? false) { continue } // directories are walked into
+
+            let finalName = nameNeedsWorkaround(name) ? safeName(for: name) : name
+            let note = finalName == name ? "" : " (its name cannot be stored on this disk; saved as \"\(finalName)\")"
+            let relDirs = (rel as NSString).deletingLastPathComponent
+            if copyOne(name: rel, from: item.path, finalName: finalName, relDirs: relDirs,
+                       destination: destination, note: note, logPath: logPath) {
+                result.copiedFiles += 1
+            } else {
+                result.failed.append(item.path)
+            }
+            tick()
         }
-        return (recovered, renamed, stillMissing)
+
+        for line in result.skippedItems.prefix(30) {
+            LogFile.append("Skipped regenerable folder/file: \(line) - not included in the backup", to: logPath)
+        }
+        if result.skippedItems.count > 30 {
+            LogFile.append("... and \(result.skippedItems.count - 30) more regenerable item(s) were skipped", to: logPath)
+        }
+        if skippedNested > 0 {
+            LogFile.append("Skipped \(skippedNested) more regenerable file(s) inside folders - not included in the backup", to: logPath)
+        }
+        if result.skippedBytes > 0 {
+            LogFile.append("Skipped \(volumeSize(result.skippedBytes)) of regenerable files in total - not included in the backup", to: logPath)
+        }
+        return result
     }
 
     /// Makes (or refreshes) today's copy on the disk, then deletes the oldest
@@ -675,69 +751,64 @@ enum BackupEngine {
             }
             let folderName = destinationFolderName(for: source, in: job)
             let destination = snapshotURL.appendingPathComponent(folderName, isDirectory: isDir.boolValue).path
+
             if isDir.boolValue {
                 try? FileManager.default.createDirectory(atPath: destination, withIntermediateDirectories: true)
-            }
-            let args = copyArguments(source: source.path, destination: destination)
-            LogFile.append("$ \(ditto) \(args.joined(separator: " "))", to: logPath)
-            var status = ProcessRunner.runLoggedWatching(ditto, args, logPath: logPath) {
-                reportProgress()
-            }
-            if status != 0 {
-                let launchFailed = (status < 0)
-                let readable = FileManager.default.isReadableFile(atPath: source.path)
-                let destExists = FileManager.default.fileExists(atPath: destination)
-                LogFile.append(
-                    "ditto finished with error code \(status)"
-                    + (launchFailed ? "" : "; source can be read: \(readable), destination already exists: \(destExists)"),
-                    to: logPath
-                )
-                // One retry: a file may be briefly locked (e.g. still open in an
-                // app) or the disk may still be waking up.
-                if !launchFailed {
-                    Thread.sleep(forTimeInterval: 2.0)
-                    LogFile.append("Retrying once...", to: logPath)
-                    status = ProcessRunner.runLoggedWatching(ditto, args, logPath: logPath) {
-                        reportProgress()
-                    }
-                    if status != 0 {
-                        LogFile.append("ditto finished with error code \(status) on the retry", to: logPath)
-                    }
+                LogFile.append("Copying \"\(source.path)\" into \"\(destination)\"...", to: logPath)
+                let result = copyFolderContents(source: source.path, destination: destination,
+                                                excludes: job.excludes, logPath: logPath) {
+                    reportProgress()
                 }
-            }
-            if status == 0 {
-                copied += 1
-                continue
-            }
-            if isDir.boolValue {
-                // A few files with names this USB disk cannot store (or files
-                // that are links) can fail the whole folder. Copy whatever is
-                // missing, using a compatible name for those files.
-                LogFile.append("Trying to recover the files that did not copy...", to: logPath)
-                let repaired = repairMissingFiles(source: source.path, destination: destination, logPath: logPath)
-                if repaired.stillMissing.isEmpty {
+                if result.failed.isEmpty {
                     copied += 1
-                    LogFile.append(
-                        "Recovered \(repaired.recovered) file(s) that had not copied"
-                        + (repaired.renamed > 0 ? " (saved \(repaired.renamed) of them under adjusted names - see the lines above)" : ""),
-                        to: logPath
-                    )
+                    LogFile.append("Copied \(source.name): \(result.copiedFiles) file(s)", to: logPath)
                 } else {
                     failed += 1
-                    let shown = min(repaired.stillMissing.count, 200)
+                    let shown = min(result.failed.count, 200)
                     for i in 0..<shown {
-                        LogFile.append("Could not copy: \(repaired.stillMissing[i])", to: logPath)
+                        LogFile.append("Could not copy: \(result.failed[i])", to: logPath)
                     }
-                    let extra = repaired.stillMissing.count - shown
+                    let extra = result.failed.count - shown
                     LogFile.append(
-                        "The folder still has \(repaired.stillMissing.count) file(s) that could not be copied"
+                        "The folder still has \(result.failed.count) file(s) that could not be copied"
                         + (extra > 0 ? " (first \(shown) listed above)" : "")
                         + " - the backup is incomplete.",
                         to: logPath
                     )
                 }
             } else {
-                failed += 1
+                let args = copyArguments(source: source.path, destination: destination)
+                LogFile.append("$ \(ditto) \(args.joined(separator: " "))", to: logPath)
+                var status = ProcessRunner.runLoggedWatching(ditto, args, logPath: logPath) {
+                    reportProgress()
+                }
+                if status != 0 {
+                    let launchFailed = (status < 0)
+                    let readable = FileManager.default.isReadableFile(atPath: source.path)
+                    let destExists = FileManager.default.fileExists(atPath: destination)
+                    LogFile.append(
+                        "ditto finished with error code \(status)"
+                        + (launchFailed ? "" : "; source can be read: \(readable), destination already exists: \(destExists)"),
+                        to: logPath
+                    )
+                    // One retry: a file may be briefly locked (e.g. still open in an
+                    // app) or the disk may still be waking up.
+                    if !launchFailed {
+                        Thread.sleep(forTimeInterval: 2.0)
+                        LogFile.append("Retrying once...", to: logPath)
+                        status = ProcessRunner.runLoggedWatching(ditto, args, logPath: logPath) {
+                            reportProgress()
+                        }
+                        if status != 0 {
+                            LogFile.append("ditto finished with error code \(status) on the retry", to: logPath)
+                        }
+                    }
+                }
+                if status == 0 {
+                    copied += 1
+                } else {
+                    failed += 1
+                }
             }
         }
 

@@ -467,6 +467,10 @@ struct JobDetail: View {
                 Button("Show log file") {
                     NSWorkspace.shared.open(AppModel.logURL)
                 }
+                Button("Clear log") {
+                    model.clearLog()
+                }
+                .help("Moves the current log to USBBackup.log.old and starts a fresh one.")
                 Spacer()
             }
 
